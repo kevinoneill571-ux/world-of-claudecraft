@@ -3,15 +3,15 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
-  <key>CFBundleDisplayName</key><string>Last Causeway</string>
+  <key>CFBundleDisplayName</key><string>Last Causeway Frontier</string>
   <key>CFBundleExecutable</key><string>LastCauseway</string>
   <key>CFBundleIconFile</key><string>LastCauseway</string>
-  <key>CFBundleIdentifier</key><string>com.lastcauseway.playtest</string>
+  <key>CFBundleIdentifier</key><string>com.lastcauseway.frontier</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Last Causeway</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>0.2.4</string>
+  <key>CFBundleVersion</key><string>6</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>

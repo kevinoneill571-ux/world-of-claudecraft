@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { classTalents, ULTIMATE_SLOT } from './classes.ts';
-import { LANES, Match, STEP } from './match.ts';
+import { classStats, classTalents, ROLE_TUNING, ULTIMATE_SLOT } from './classes.ts';
+import { distance, SIEGE_LANES, TEAM_BASES } from './maps.ts';
+import { AUTO_ATTACK_RANGE, dispositionOf, Match, STEP } from './match.ts';
 import {
   abilityPower,
   createProgression,
@@ -61,13 +62,15 @@ test('passives affect movement, attack interval and damage, with up to five addi
   assert.equal(critStacks(5, 0.99), 5);
 });
 
-test('the Warden starts at 400 health and survives 300 damage', () => {
+test('the damage Warden starts at 325 health and survives 300 damage', () => {
   const match = new Match();
   const { player } = match;
-  const beast = match.fighters.find((fighter) => fighter.side === 'wild');
-  assert.equal(player.hp, 400);
+  const beast = match.fighters.find(
+    (fighter) => fighter.side === 'wild' && fighter.temperament === 'hostile',
+  );
+  assert.equal(player.hp, 325);
   match.damage(beast, player, 300);
-  assert.equal(player.hp, 100);
+  assert.equal(player.hp, 25);
   assert.equal(player.respawnAt, 0);
 });
 
@@ -105,7 +108,7 @@ test('an ally follow-up grants real XP and earlier revival while preserving all 
 test('solo deaths preserve XP and loot and do not reward unrelated or expired follow-up kills', () => {
   const match = new Match();
   const [player, ally, , foe, otherFoe] = match.fighters;
-  const beast = match.fighters[6];
+  const beast = match.fighters.find((fighter) => fighter.temperament === 'hostile');
   player.gold = 80;
   player.relics = 1;
   match.earn(player, 50);
@@ -134,31 +137,36 @@ test('solo deaths preserve XP and loot and do not reward unrelated or expired fo
   assert.equal(otherFoe.hp, otherFoe.maxHp);
 });
 
-test('normal movement and skill inputs can reach max level in a repeatable match', () => {
+test('keyboard movement, targeting, and skill inputs reach max level in a repeatable frontier fight', () => {
   function simulate() {
-    const match = new Match(2026);
+    const match = new Match(2026, 'frontier');
     const hero = match.player;
-    match.playerOrder({ x: 490, y: 344 }, null);
     let ticks = 0;
-    for (; ticks < 6000 && hero.progress.level < MAX_LEVEL; ticks++) {
-      if (hero.hp > 0 && hero.progress.points) {
-        const preferred = hero.progress.last === 7 ? 0 : 7;
-        match.train(preferred);
+    for (; ticks < 10000 && hero.progress.level < MAX_LEVEL; ticks++) {
+      if (hero.hp <= 0) {
+        match.tick();
+        continue;
       }
-      const target = match.nearest(hero, 260);
-      if (hero.hp > 0 && ticks % 5 === 0) {
-        if (target) {
-          match.playerOrder(target, target);
+      if (hero.progress.points) match.train(hero.progress.last === 7 ? 0 : 7);
+      const target =
+        match.fighters
+          .filter((unit) => match.canAttack(hero, unit))
+          .sort((a, b) => distance(hero, a) - distance(hero, b))[0] ?? null;
+      match.selectTarget(target);
+      if (target) {
+        const yaw = Math.atan2(target.x - hero.x, hero.y - target.y);
+        const turn = Math.atan2(Math.sin(yaw - hero.heading), Math.cos(yaw - hero.heading));
+        match.moving.x = Math.abs(turn) > 0.13 ? Math.sign(turn) : 0;
+        match.moving.y = Math.abs(turn) < 0.72 && distance(hero, target) > 76 ? 1 : 0;
+        if (distance(hero, target) < 199) {
           match.cast(0);
           match.cast(1);
-        } else {
-          match.playerOrder({ x: 560, y: 350 }, null);
         }
-        if (hero.hp < hero.maxHp / 2) match.cast(3);
       }
+      if (hero.hp < hero.maxHp / 2) match.cast(3);
       match.tick();
     }
-    return [hero.progress.level, ticks, hero.gold, match.score.ember, match.score.ash];
+    return [hero.progress.level, ticks, hero.gold];
   }
   const result = simulate();
   assert.equal(result[0], MAX_LEVEL);
@@ -173,7 +181,7 @@ test('each pre-match class has its own four core upgrades and the same passive r
   for (const classId of ['tank', 'healer']) {
     assert.equal(match.selectClass(classId), true);
     assert.equal(player.classId, classId);
-    assert.equal(player.hp, classId === 'tank' ? 560 : 400);
+    assert.equal(player.hp, classId === 'tank' ? 580 : 400);
     const talents = classTalents(classId);
     assert.equal(talents.length, 8);
     assert.deepEqual(talents.slice(4), defaultTalents.slice(4));
@@ -200,7 +208,8 @@ test('Shieldbearer stuns, redirects enemies, reduces damage, and absorbs hits fo
   Object.assign(tank, { x: 450, y: 350 });
   Object.assign(ally, { x: 524, y: 350 });
   Object.assign(duelist, { x: 537, y: 350 });
-  Object.assign(marshal, { x: 544, y: 380 });
+  Object.assign(marshal, { x: 544, y: 380, classId: 'warden' });
+  marshal.cooldown[ULTIMATE_SLOT] = 40;
 
   assert.equal(match.cast(0, tank, duelist), true);
   assert.equal(duelist.hp, duelist.maxHp - 54);
@@ -215,10 +224,12 @@ test('Shieldbearer stuns, redirects enemies, reduces damage, and absorbs hits fo
   assert.ok(tank.hp < hpBefore);
   assert.equal(ally.hp, ally.maxHp);
 
+  tank.hp = tank.maxHp - 150;
   assert.equal(match.cast(2), true);
+  assert.equal(tank.hp, tank.maxHp - 150 + ROLE_TUNING.braceHeal);
   const hpAfter = tank.hp;
   match.damage(marshal, tank, 100);
-  assert.equal(tank.hp, hpAfter - 65);
+  assert.equal(tank.hp, hpAfter - 57);
 
   assert.equal(match.cast(3), true);
   assert.equal(tank.barrier.amount, 210);
@@ -229,30 +240,26 @@ test('Shieldbearer stuns, redirects enemies, reduces damage, and absorbs hits fo
   assert.equal(ally.support.get(tank.id), match.time);
 });
 
-test('Field Healer damage, healing, and shielding scale through the normal cast path', () => {
+test('Field Healer has a light attack and an instant heal that honors a selected ally', () => {
   const match = new Match();
   match.selectClass('healer');
   const [healer, ally, secondAlly, foe] = match.fighters;
-  Object.assign(healer, { x: 450, y: 350, hp: 300 });
+  Object.assign(healer, { x: 450, y: 350, hp: 270 });
   Object.assign(ally, { x: 470, y: 350, hp: 45 });
-  Object.assign(secondAlly, { x: 495, y: 350, hp: 200 });
+  Object.assign(secondAlly, { x: 750, y: 350, hp: 190 });
   Object.assign(foe, { x: 567, y: 350 });
-
   assert.equal(match.cast(0, healer, foe), true);
-  assert.equal(ally.hp, 79);
-  assert.equal(foe.hp, foe.maxHp - 48);
-  match.earn(healer, 75);
-  match.train(1);
+  assert.equal(ally.hp, 45);
+  assert.equal(foe.hp, foe.maxHp - 28);
+  match.selectTarget(secondAlly);
+  assert.equal(match.cast(1), false);
+  assert.equal(healer.cooldown[1], 0);
+  secondAlly.x = 480;
   assert.equal(match.cast(1), true);
-  assert.equal(ally.hp, 226);
-  assert.equal(match.cast(2), true);
-  assert.ok(secondAlly.barrier.amount > 106);
-  assert.equal(ally.barrier, undefined);
-  assert.equal(match.cast(3), true);
-  assert.equal(ally.hp, ally.maxHp);
-  assert.equal(secondAlly.hp, 400);
-  assert.ok(healer.hp > 400);
-  assert.ok(foe.hp < foe.maxHp - 48);
+  assert.equal(secondAlly.hp, 190 + ROLE_TUNING.bindingHeal);
+  assert.equal(ally.hp, 45);
+  assert.equal(healer.cooldown[1], 14);
+  assert.equal(match.cast(1), false);
 });
 
 test('support alone earns assist XP and can count toward sacrifice credit', () => {
@@ -291,6 +298,7 @@ test('each class pick fills the other roles and non-controlled heroes use their 
   Object.assign(healer, { x: 420, y: 340 });
   Object.assign(tank, { x: 480, y: 350 });
   Object.assign(foe, { x: 558, y: 350 });
+  foe.cooldown[ULTIMATE_SLOT] = 40;
   match.tick();
   assert.ok(warden.hp >= 197);
   assert.ok(healer.cooldown[1] > match.time);
@@ -306,62 +314,71 @@ test('each class pick fills the other roles and non-controlled heroes use their 
   assert.equal(warden.hp, wardenHp);
 });
 
-test('selection filters out enemies and downed heroes and can cycle without dropping shared orders', () => {
+test('target selection leaves position and facing untouched, and Tab cycles living friendly heroes', () => {
   const match = new Match();
   const [warden, healer, tank] = match.party;
   const foe = match.fighters[3];
   tank.hp = 0;
-  assert.ok(match.selectGroup([healer, foe, tank, warden]));
-  assert.deepEqual(match.selection, [warden, healer]);
-  assert.equal(match.controlled, warden);
-
-  match.playerOrder(foe, foe);
+  tank.respawnAt = Infinity;
+  const starting = { x: warden.x, y: warden.y, heading: warden.heading };
+  match.selectTarget(foe);
+  for (let i = 0; i < 20; i++) match.tick();
+  assert.equal(match.target, foe);
+  assert.deepEqual({ x: warden.x, y: warden.y, heading: warden.heading }, starting);
   assert.equal(match.cycleHero(), true);
   assert.equal(match.controlled, healer);
-  assert.equal(match.target, foe);
+  assert.equal(match.target, null);
   assert.equal(match.cycleHero(true), true);
   assert.equal(match.controlled, warden);
-  assert.equal(match.target, foe);
-
-  match.playerOrder({ x: 350, y: 380 }, null);
-  const positions = match.selection.map((hero) => hero.x);
-  for (let i = 0; i < 8; i++) match.tick();
-  assert.ok(warden.x > positions[0]);
-  assert.ok(healer.x > positions[1]);
-  assert.equal(match.selectHero(healer), true);
-  assert.deepEqual(match.selection, [healer]);
-  assert.equal(match.cycleHero(), false);
   assert.equal(match.selectHero(foe), false);
+  match.moving.x = 1;
+  match.tick();
+  assert.ok(warden.heading > starting.heading);
+  match.moving.x = 0;
+  match.moving.y = 1;
+  match.tick();
+  assert.ok(distance(warden, starting) > 0);
 });
 
 test('cycling the lead hero keeps separate talent points and ultimate cooldowns', () => {
   const match = new Match();
-  const [warden, healer, tank] = match.party;
-  assert.ok(match.selectGroup(match.party));
+  const [warden, healer, tank, foe] = match.fighters;
+  match.rng.next = () => 0.99;
   match.earn(warden, 75);
   match.train(0);
   assert.equal(warden.progress.ranks[0], 1);
   assert.equal(healer.progress.ranks[0], 0);
-  for (const hero of [warden, healer, tank]) {
-    assert.equal(match.controlled, hero);
-    assert.equal(match.cast(ULTIMATE_SLOT), true);
-    assert.equal(hero.cooldown[ULTIMATE_SLOT], 45);
-    assert.equal(match.cast(ULTIMATE_SLOT), false);
-    match.cycleHero();
-  }
-  match.damage(match.fighters[3], warden, 1000);
+  Object.assign(foe, { x: warden.x, y: warden.y - 150 });
+  match.selectTarget(foe);
+  assert.equal(match.cast(ULTIMATE_SLOT), true);
+  assert.equal(warden.cooldown[ULTIMATE_SLOT], 45);
+  assert.equal(match.cycleHero(), true);
+  assert.equal(match.controlled, healer);
+  assert.equal(match.cast(ULTIMATE_SLOT), false);
+  assert.equal(healer.cooldown[ULTIMATE_SLOT], 0);
+  Object.assign(tank, { hp: 0, respawnAt: 8 });
+  match.selectTarget(tank);
+  assert.equal(match.cast(ULTIMATE_SLOT), true);
+  assert.equal(healer.cooldown[ULTIMATE_SLOT], 100);
+  assert.equal(match.cycleHero(), true);
+  assert.equal(match.controlled, tank);
+  assert.equal(match.cast(ULTIMATE_SLOT), true);
+  assert.equal(tank.cooldown[ULTIMATE_SLOT], 45);
+  assert.equal(match.cycleHero(), true);
+  match.damage(foe, warden, 1000);
   match.time = 10;
   match.revive(warden);
   assert.equal(warden.cooldown[ULTIMATE_SLOT], 45);
   assert.equal(match.cast(ULTIMATE_SLOT), false);
   match.time = 45;
+  match.selectTarget(foe);
   assert.equal(match.cast(ULTIMATE_SLOT), true);
 });
 
 test('creep kills pay gold and XP, and their lane spawns return', () => {
   const match = new Match();
   const creeps = match.fighters.filter((fighter) => fighter.kind === 'creep');
-  assert.ok(LANES.every((lane) => creeps.some((creep) => Math.abs(creep.home.y - lane.y) <= 20)));
+  assert.ok(SIEGE_LANES.every((_, i) => creeps.filter((creep) => creep.lane === i).length === 4));
   const enemy = creeps.find((fighter) => fighter.side === 'ash');
   match.damage(match.player, enemy, 1000);
   assert.equal(match.player.gold, 51);
@@ -378,7 +395,7 @@ test('all lane shops gate purchases by proximity and inventory follows each hero
   const [warden, healer] = match.party;
   warden.gold = 400;
   assert.equal(match.buyItem(2), false);
-  for (const lane of LANES) {
+  for (const lane of SIEGE_LANES) {
     Object.assign(warden, lane.shop);
     assert.equal(match.nearbyShop(), lane);
   }
@@ -391,8 +408,8 @@ test('all lane shops gate purchases by proximity and inventory follows each hero
   match.rng.next = () => 0.9;
   const foe = match.fighters[3];
   match.attack(warden, foe);
-  assert.equal(foe.maxHp - foe.hp, 32);
-  assert.ok(Math.abs(warden.nextAttack - 0.8) < 0.00001);
+  assert.equal(foe.maxHp - foe.hp, 17);
+  assert.ok(Math.abs(warden.nextAttack - 1 / 1.15) < 0.00001);
 
   assert.equal(match.buyItem(0), true);
   assert.equal(match.castItem(0), true);
@@ -405,4 +422,165 @@ test('all lane shops gate purchases by proximity and inventory follows each hero
   match.revive(warden);
   assert.equal(warden.items.has('iron-edge'), true);
   assert.equal(match.castItem(0), false);
+});
+
+test('green wildlife is protected, yellow wildlife retaliates only against its attacker, and red wildlife attacks on proximity', () => {
+  const match = new Match(91, 'frontier');
+  const hero = match.player;
+  const green = match.fighters.find((unit) => unit.temperament === 'friendly');
+  const yellow = match.fighters.find((unit) => unit.temperament === 'neutral');
+  const red = match.fighters.find((unit) => unit.temperament === 'hostile');
+  const bystander = match.spawn('Visitor', 'ember', 'hero', hero.x, hero.y + 44);
+  for (const [unit, disposition] of [
+    [green, 'friendly'],
+    [yellow, 'neutral'],
+    [red, 'hostile'],
+  ]) {
+    assert.equal(dispositionOf(unit, hero), disposition);
+    Object.assign(unit, { x: hero.x, y: hero.y - 34, home: { x: hero.x, y: hero.y - 34 } });
+  }
+  match.selectTarget(green);
+  assert.equal(match.toggleAutoAttack(), false);
+  assert.equal(match.cast(0), false);
+  assert.equal(match.damage(hero, green, 50), false);
+  assert.equal(match.damage(green, hero, 50), false);
+
+  const hp = hero.hp;
+  match.updateNpc(yellow);
+  assert.equal(hero.hp, hp);
+  assert.equal(match.damage(yellow, hero, 24), false);
+  match.selectTarget(yellow);
+  assert.equal(match.cast(0), true);
+  assert.ok(yellow.provoked.has(hero.id));
+  assert.equal(match.damage(yellow, bystander, 24), false);
+  match.updateNpc(yellow);
+  assert.ok(hero.hp < hp);
+
+  const remaining = hero.hp;
+  match.updateNpc(red);
+  assert.ok(hero.hp < remaining);
+  match.revive(yellow);
+  assert.equal(yellow.provoked.size, 0);
+  assert.equal(match.canAttack(yellow, hero), false);
+});
+
+test('right-click auto-attack waits for melee range, ticks on its own interval, and stops on retarget', () => {
+  const match = new Match(91, 'frontier');
+  const hero = match.player;
+  const neutral = match.fighters.find((unit) => unit.temperament === 'neutral');
+  match.rng.next = () => 0.94;
+  Object.assign(neutral, { x: hero.x, y: hero.y - AUTO_ATTACK_RANGE - 10, stunUntil: 99 });
+  const { hp } = neutral;
+  match.selectTarget(neutral);
+  match.tick();
+  assert.equal(neutral.hp, hp);
+  assert.equal(match.toggleAutoAttack(), true);
+  match.tick();
+  assert.equal(neutral.hp, hp);
+  neutral.y = hero.y - AUTO_ATTACK_RANGE + 15;
+  match.tick();
+  assert.equal(neutral.hp, hp - 14);
+  assert.ok(neutral.provoked.has(hero.id));
+  for (let tick = 0; tick < 19; tick++) match.tick();
+  assert.equal(neutral.hp, hp - 14);
+  match.tick();
+  assert.equal(neutral.hp, hp - 28);
+  match.selectTarget(null);
+  assert.equal(match.autoAttacking, false);
+});
+
+test('Warden abilities emit four distinct effects with the expected targets and lifetimes', () => {
+  const match = new Match(91, 'frontier');
+  const hero = match.player;
+  const enemy = match.fighters.find((unit) => unit.temperament === 'hostile');
+  Object.assign(enemy, { x: hero.x + 31, y: hero.y - 142, hp: 700, maxHp: 700 });
+  match.selectTarget(enemy);
+  for (let i = 0; i < 4; i++) assert.equal(match.cast(i), true);
+  const effect = (type) => match.effects.find((entry) => entry.type === type);
+  assert.equal(effect('cinder').x, enemy.x);
+  assert.equal(effect('ashfall').radius, 82);
+  assert.ok(effect('rift').origin.y > effect('rift').y);
+  assert.equal(effect('firebreak').radius, 142);
+  assert.ok(effect('firebreak').end > effect('ashfall').end);
+});
+
+test('a grounded healing grove pulses once per second for six seconds and only heals occupants', () => {
+  const match = new Match(91, 'frontier');
+  match.selectClass('healer');
+  const caster = match.player;
+  const near = match.spawn('Near ally', 'ember', 'hero', caster.x + 80, caster.y, 0, 0, 400);
+  const far = match.spawn('Far ally', 'ember', 'hero', caster.x - 220, caster.y, 0, 0, 400);
+  for (const ally of [near, far]) Object.assign(ally, { hp: 50, combatUntil: 99, stunUntil: 99 });
+  assert.equal(match.cast(2), true);
+  assert.equal(caster.cooldown[2], 10);
+  for (let i = 0; i < 19; i++) match.tick();
+  assert.equal(near.hp, 50);
+  match.tick();
+  assert.equal(near.hp, 50 + ROLE_TUNING.groveHeal);
+  for (let i = 0; i < 100; i++) match.tick();
+  assert.equal(near.hp, 50 + ROLE_TUNING.groveHeal * 6);
+  assert.equal(far.hp, 50);
+  for (let i = 0; i < 20; i++) match.tick();
+  assert.equal(near.hp, 50 + ROLE_TUNING.groveHeal * 6);
+});
+
+test('Last Light raises one selected ally on the spot and does not spend cooldown on invalid targets', () => {
+  const match = new Match();
+  match.selectClass('healer');
+  const [caster, first, second, foe] = match.fighters;
+  Object.assign(caster, { x: 480, y: 350, hp: 180 });
+  Object.assign(first, { x: 520, y: 345, hp: 0, respawnAt: 8 });
+  Object.assign(second, { x: 740, y: 340, hp: 0, respawnAt: 8 });
+  assert.equal(match.cast(ULTIMATE_SLOT, caster, second), false);
+  assert.equal(caster.cooldown[ULTIMATE_SLOT], 0);
+  second.x = 561;
+  match.selectTarget(second);
+  assert.equal(match.target, second);
+  assert.equal(match.cast(ULTIMATE_SLOT), true);
+  assert.deepEqual([second.x, second.y, second.hp], [561, 340, Math.ceil(second.maxHp * 0.55)]);
+  assert.equal(first.hp, 0);
+  assert.equal(caster.hp, 180);
+  assert.equal(caster.cooldown[ULTIMATE_SLOT], 100);
+  match.damage(foe, caster, 999);
+  match.time = 10;
+  match.revive(caster);
+  assert.equal(caster.cooldown[ULTIMATE_SLOT], 100);
+});
+
+test('AI healer raises a fallen teammate in combat rather than waiting for the shrine', () => {
+  const match = new Match();
+  const [warden, healer, tank, enemy] = match.fighters;
+  Object.assign(warden, { x: 500, y: 350 });
+  Object.assign(healer, { x: 445, y: 350 });
+  Object.assign(tank, { x: 550, y: 350, hp: 0, respawnAt: 8 });
+  Object.assign(enemy, { x: 569, y: 350 });
+  match.tick();
+  assert.ok(tank.hp > 0);
+  assert.notEqual(tank.x, tank.home.x);
+  assert.ok(healer.cooldown[ULTIMATE_SLOT] > 99);
+  assert.ok(match.signals.some((event) => event.type === 'resurrect' && event.target === tank));
+});
+
+test('damage stat choices trade spell power for better crits and scale through level-ups', () => {
+  const intellect = classStats('warden', 1, 'Intellect');
+  const agility = classStats('warden', 1, 'Agility');
+  assert.ok(intellect.spell > agility.spell);
+  assert.ok(agility.attack > intellect.attack);
+  assert.ok(agility.spellCrit > intellect.spellCrit);
+  assert.ok(classStats('warden', 12, 'Intellect').spellCrit > intellect.spellCrit);
+  assert.ok(classStats('warden', 12, 'Agility').basicCrit > agility.basicCrit);
+  assert.ok(classStats('tank', 12).mitigation > classStats('tank', 1).mitigation);
+  const plain = new Match(91, 'frontier');
+  const hero = plain.player;
+  const enemy = plain.fighters.find((unit) => unit.temperament === 'hostile');
+  Object.assign(enemy, { x: hero.x + 22, y: hero.y - 141, hp: 700, maxHp: 700 });
+  hero.hp = 90;
+  plain.selectTarget(enemy);
+  assert.equal(plain.cast(ULTIMATE_SLOT), true);
+  assert.equal(hero.hp, 90);
+  assert.ok(enemy.hp < 700);
+  assert.equal(
+    plain.effects.some((effect) => effect.type === 'heal'),
+    false,
+  );
 });

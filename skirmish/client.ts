@@ -1,22 +1,63 @@
 import { Battlefield } from './battlefield.ts';
+import { Campaign, SIEGE_REWARD } from './campaign.ts';
 import {
   CORE_COUNT,
+  type CoreAbility,
+  classStats,
   classTalents,
+  type DamageFocus,
   type HeroClassId,
   heroClasses,
+  passiveTalents,
   ULTIMATE_SLOT,
 } from './classes.ts';
 import { itemShop } from './items.ts';
-import { type Fighter, HEIGHT, Match, type Point, type Signal, STEP, WIDTH } from './match.ts';
+import {
+  CAPTURE_SECONDS,
+  distance,
+  INTERACT_RANGE,
+  type Landmark,
+  type Point,
+  SIEGE_LANES,
+} from './maps.ts';
+import {
+  AUTO_ATTACK_RANGE,
+  defeatRewards,
+  dispositionOf,
+  type Fighter,
+  type Signal,
+  STEP,
+} from './match.ts';
 import { canUpgrade, MAX_LEVEL, MAX_RANK, modifiers, xpNeeded } from './progression.ts';
+import {
+  canSpecialize,
+  effectiveAbility,
+  type SpecializationId,
+  specializationIds,
+  specializationLevels,
+  specializationRank,
+  specializationTracks,
+} from './specializations.ts';
+import {
+  dispositionColors,
+  drawTargetPortrait,
+  isCombatant,
+  type SceneTarget,
+} from './target-portrait.ts';
 
 const get = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const button = (id: string) => get<HTMLButtonElement>(id);
-const match = new Match();
-const field = new Battlefield(get<HTMLCanvasElement>('battlefield'));
+const campaign = new Campaign();
+let match = campaign.world;
+let selectedLandmark: Landmark | null = null;
+let targetCycleOrigin: Point | null = null;
+const field = new Battlefield(
+  get<HTMLCanvasElement>('battlefield'),
+  get<HTMLCanvasElement>('minimap'),
+);
 let player = match.controlled;
 let progress = player.progress;
-let talents = classTalents(player.classId);
+let talents: (CoreAbility | (typeof passiveTalents)[number])[] = classTalents(player.classId);
 const ui = {
   status: get('session-status'),
   clock: get('match-clock'),
@@ -55,13 +96,15 @@ const symbols: Record<string, string> = {
   shield: '⬟',
   brace: '⟐',
   rampart: '▦',
+  grove: '❧',
 };
 const numeric = new Intl.NumberFormat(document.documentElement.lang);
-const directions = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown']);
-const skillKeys = ['q', 'w', 'e', 'r'];
+const directions = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'w', 'a', 's', 'd']);
+const skillKeys = ['1', '2', '3', '4'];
 const keys = new Set<string>();
-let mode: 'ready' | 'running' | 'paused' = 'ready';
+let mode: 'ready' | 'running' | 'paused' | 'results' = 'ready';
 let focusedTalent = -1;
+let damageFocus: DamageFocus = 'Intellect';
 let feedbackUntil = 0;
 
 function clock(time: number) {
@@ -96,7 +139,7 @@ const rows = talents.map((talent, index) => {
   train.textContent = '+';
   train.addEventListener('click', () => {
     focusedTalent = index;
-    match.train(index);
+    if (mode === 'running') match.train(index);
     refresh();
   });
   const inspect = () => {
@@ -138,16 +181,20 @@ const skills = talents.slice(0, CORE_COUNT).map((talent, index) => {
 });
 
 const classTips: Record<HeroClassId, string> = {
-  warden: 'Use Q to ignite a target before W for bonus damage.',
-  tank: 'Cast E before W to blunt the attacks you draw. Use R to shield allies when they are in trouble.',
+  warden:
+    'Ignite a target with 1, then use 2 for bonus damage. Turn toward safety and press 3 to escape.',
+  tank: 'Use 3 to heal and brace before drawing several enemies in with 2. Use 4 to shield the group.',
   healer:
-    'Stay near your team. W targets the lowest health percentage and R heals the whole group in range.',
+    'Use 2 for emergencies, 3 to heal allies standing in the grove, and 4 on a fallen teammate.',
 };
 
 function showClass(classId: HeroClassId) {
-  if (mode !== 'ready' || !match.selectClass(classId)) return;
+  if (mode !== 'ready' || !match.selectClass(classId, damageFocus)) return;
   const hero = heroClasses[classId];
   get('class-summary').textContent = hero.summary;
+  get('damage-focus').hidden = classId !== 'warden';
+  button('focus-intellect').setAttribute('aria-pressed', String(damageFocus === 'Intellect'));
+  button('focus-agility').setAttribute('aria-pressed', String(damageFocus === 'Agility'));
   const preview = get('class-abilities');
   preview.replaceChildren(
     ...hero.abilities.map((spell) => {
@@ -163,14 +210,41 @@ ${spell.cooldown}s cooldown`;
   showControlledHero();
 }
 
+button('focus-intellect').addEventListener('click', () => {
+  damageFocus = 'Intellect';
+  showClass('warden');
+});
+button('focus-agility').addEventListener('click', () => {
+  damageFocus = 'Agility';
+  showClass('warden');
+});
+
 function showControlledHero() {
+  if (player !== match.controlled) {
+    selectedLandmark = null;
+    targetCycleOrigin = null;
+  }
   player = match.controlled;
   progress = player.progress;
   const hero = heroClasses[player.classId];
-  talents = classTalents(player.classId);
   focusedTalent = -1;
   get('class-name').textContent = hero.name;
-  get('class-tip').textContent = classTips[player.classId];
+  showAbilityKit();
+  feedbackUntil = 0;
+  ui.detail.textContent = 'Select a talent to see how it works.';
+  field.draw(match, selectedLandmark);
+  refresh();
+}
+
+function showAbilityKit() {
+  const kit = heroClasses[player.classId].abilities.map((_, slot) =>
+    effectiveAbility(progress, player.classId, slot),
+  );
+  talents = [...kit, ...passiveTalents];
+  const specialization = progress.specialization?.path;
+  get('class-tip').textContent = specialization
+    ? kit.map((spell) => spell.key + ' ' + spell.name).join(' · ')
+    : classTips[player.classId];
   rows.forEach(({ row, name, icon }, index) => {
     const talent = talents[index];
     row.style.setProperty('--tone', talent.color);
@@ -178,18 +252,18 @@ function showControlledHero() {
     icon.textContent = symbols[talent.icon];
   });
   skills.forEach(({ skill, icon }, index) => {
-    const ability = hero.abilities[index];
-    skill.style.setProperty('--tone', ability.color);
-    skill.setAttribute('aria-label', `${ability.name} (${ability.key})`);
-    skill.title = `${ability.name} (${ability.key})
-${ability.description}
-${ability.cooldown}s cooldown`;
-    icon.textContent = symbols[ability.icon];
+    const spell = kit[index];
+    skill.style.setProperty('--tone', spell.color);
+    skill.setAttribute('aria-label', `${spell.name} (${spell.key})`);
+    icon.textContent = symbols[spell.icon];
   });
-  feedbackUntil = 0;
-  ui.detail.textContent = 'Select a talent to see how it works.';
-  field.draw(match);
-  refresh();
+}
+
+function abilityHint(spell: CoreAbility) {
+  const health = spell.healthCost
+    ? ` Costs ${Math.round(spell.healthCost * 100)}% of maximum health.`
+    : '';
+  return spell.description + health;
 }
 
 function selectHero(hero: Fighter) {
@@ -198,7 +272,7 @@ function selectHero(hero: Fighter) {
   showControlledHero();
 }
 
-const partyCards = match.party.map((hero) => {
+const partyCards = match.party.map((hero, index) => {
   const card = document.createElement('button');
   card.className = 'party-card';
   card.type = 'button';
@@ -211,19 +285,29 @@ const partyCards = match.party.map((hero) => {
   fill.className = 'party-health';
   fill.setAttribute('aria-hidden', 'true');
   card.append(icon, name, role, fill);
-  card.addEventListener('click', () => selectHero(hero));
+  card.addEventListener('click', () => {
+    const hero = match.party[index];
+    if (hero.hp <= 0) setSceneTarget(hero);
+    else selectHero(hero);
+  });
   get('party').append(card);
-  return { hero, card, icon, role, fill };
+  return { index, card, icon, role, fill };
 });
 
 function refreshParty() {
-  for (const { hero, card, icon, role, fill } of partyCards) {
+  for (const { index, card, icon, role, fill } of partyCards) {
+    const hero = match.party[index];
     const info = heroClasses[hero.classId];
     card.style.setProperty('--tone', info.color);
-    card.disabled = mode !== 'running' || hero.hp <= 0;
-    card.setAttribute('aria-pressed', String(match.selection.includes(hero)));
+    card.disabled = mode !== 'running' || (hero.hp <= 0 && hero === player);
+    card.setAttribute('aria-pressed', String(hero === player));
     card.dataset.active = String(hero === player);
-    card.setAttribute('aria-label', `${hero.name}, ${info.role}, ${Math.ceil(hero.hp)} health`);
+    card.setAttribute(
+      'aria-label',
+      hero.hp <= 0
+        ? 'Target fallen ' + hero.name
+        : `${hero.name}, ${info.role}, ${Math.ceil(hero.hp)} health`,
+    );
     icon.textContent = symbols[info.icon];
     role.textContent = hero.hp > 0 ? info.role : 'Down';
     fill.style.width = `${(100 * hero.hp) / hero.maxHp}%`;
@@ -339,12 +423,120 @@ function announce(message: string, tone = '') {
   if (ui.log.children.length > 5) ui.log.lastElementChild?.remove();
 }
 
+const specializationGrid = get('specialization-tracks');
+let displayedTree: HeroClassId | undefined;
+let specializationNodes: {
+  path: SpecializationId;
+  tier: number;
+  nodeButton: HTMLButtonElement;
+  status: HTMLElement;
+}[] = [];
+let previewButtons: HTMLButtonElement[] = [];
+
+for (const view of ['specializations', 'ranks'] as const) {
+  button(`view-${view}`).addEventListener('click', () => {
+    const showTree = view === 'specializations';
+    get('specialization-view').hidden = !showTree;
+    get('rank-view').hidden = showTree;
+    button('view-specializations').setAttribute('aria-pressed', String(showTree));
+    button('view-ranks').setAttribute('aria-pressed', String(!showTree));
+  });
+}
+
+function refreshSpecializations() {
+  if (displayedTree !== player.classId) {
+    displayedTree = player.classId;
+    specializationNodes = [];
+    previewButtons = [];
+    specializationGrid.classList.toggle('three-tracks', player.classId === 'healer');
+    specializationGrid.replaceChildren();
+    for (const path of specializationIds) {
+      const track = specializationTracks[path];
+      if (track.classId !== player.classId) continue;
+      const branch = document.createElement('section');
+      branch.className = 'specialization-track';
+      const title = document.createElement('h3');
+      title.textContent = track.name;
+      branch.append(title);
+      const preview = document.createElement('button');
+      preview.type = 'button';
+      preview.className = 'try-path';
+      preview.textContent = 'Try';
+      preview.setAttribute('aria-label', `Try ${track.name}`);
+      preview.addEventListener('click', () => {
+        if (mode !== 'running' || !campaign.preview(path)) return;
+        switchRegion();
+        announce(`Practicing ${track.name}.`, 'special');
+      });
+      branch.append(preview);
+      previewButtons.push(preview);
+      track.nodes.forEach(([name, description], index) => {
+        const tier = index + 1;
+        const nodeButton = document.createElement('button');
+        nodeButton.className = 'specialization-node';
+        nodeButton.type = 'button';
+        const label = document.createElement('strong');
+        label.textContent = name;
+        const effect = document.createElement('span');
+        effect.textContent = description;
+        const status = document.createElement('small');
+        nodeButton.append(label, effect, status);
+        nodeButton.addEventListener('click', () => {
+          if (mode === 'running' && match.specialize(path, tier)) {
+            showAbilityKit();
+            announce(`${player.name} learned ${name}.`, 'special');
+          }
+          refresh();
+        });
+        branch.append(nodeButton);
+        specializationNodes.push({ path, tier, nodeButton, status });
+      });
+      specializationGrid.append(branch);
+    }
+  }
+  const canPreview = campaign.canPreview() && mode === 'running';
+  const trainingNote = get('training-note');
+  trainingNote.hidden = match.region !== 'frontier';
+  trainingNote.textContent = match.practice
+    ? 'Practice only. Try another path or leave to return to your hero.'
+    : canPreview
+      ? 'You’re near the Training Yard. Try any path before spending points.'
+      : 'Try paths at the Training Yard near Rowan.';
+  for (const preview of previewButtons) preview.hidden = !canPreview;
+  for (const { path, tier, nodeButton, status } of specializationNodes) {
+    const rank = specializationRank(progress, path);
+    const learned = rank >= tier;
+    const locked = progress.specialization && progress.specialization.path !== path;
+    const level = specializationLevels[tier - 1];
+    const available =
+      mode === 'running' && !match.practice && canSpecialize(progress, player.classId, path, tier);
+    nodeButton.disabled = !available;
+    nodeButton.classList.toggle('learned', learned);
+    status.textContent = learned
+      ? match.practice
+        ? 'In practice'
+        : 'Learned'
+      : match.practice
+        ? 'Preview only'
+        : locked
+          ? 'Other path chosen'
+          : progress.level < level
+            ? `Level ${level}`
+            : rank < tier - 1
+              ? 'Requires previous talent'
+              : progress.points === 0
+                ? 'Need 1 point'
+                : 'Learn · 1 point';
+  }
+}
+
 function refreshTalents() {
+  refreshSpecializations();
   ui.points.textContent = numeric.format(progress.points);
   ui.points.parentElement?.classList.toggle('available', progress.points > 0);
   rows.forEach(({ row, name, ranks, train }, index) => {
     const last = progress.last === index;
-    const available = canUpgrade(progress, index) && mode === 'running';
+    const available = canUpgrade(progress, index) && mode === 'running' && !match.practice;
     const rank = progress.ranks[index];
     row.classList.toggle('selected', last);
     row.classList.toggle('ready', available);
@@ -371,7 +563,7 @@ function refreshTalents() {
   const stats = modifiers(progress);
   const current =
     focusedTalent < CORE_COUNT
-      ? player.classId === 'tank' && focusedTalent === 2
+      ? player.classId === 'healer' && focusedTalent === ULTIMATE_SLOT
         ? ''
         : 'Each rank adds 24% of base power.'
       : [
@@ -380,10 +572,11 @@ function refreshTalents() {
           `Current basic attack bonus: ${numeric.format((stats.damage - 1) * 100)}%.`,
           `Current crit chance: ${numeric.format(stats.crit * 100)}%.`,
         ][focusedTalent - CORE_COUNT];
-  const cooldown =
-    focusedTalent < CORE_COUNT ? heroClasses[player.classId].abilities[focusedTalent].cooldown : 0;
+  const spell =
+    focusedTalent < CORE_COUNT ? effectiveAbility(progress, player.classId, focusedTalent) : null;
+  const cooldown = spell?.cooldown;
   ui.detail.textContent =
-    talent.description +
+    (spell ? abilityHint(spell) : talent.description) +
     (cooldown
       ? ` ${focusedTalent === ULTIMATE_SLOT ? 'Ultimate. ' : ''}${cooldown}s cooldown. `
       : ' ') +
@@ -402,10 +595,243 @@ function paintBar(fill: HTMLElement, value: number, max: number, label: HTMLElem
   if (meter) {
     meter.max = max;
     meter.value = value;
+    meter.setAttribute('aria-valuetext', text);
+  }
+}
+
+const questRows = campaign.quests.map((quest) => {
+  const row = document.createElement('div');
+  row.className = 'quest-row';
+  const title = document.createElement('strong');
+  title.textContent = quest.name;
+  const result = document.createElement('span');
+  const detail = document.createElement('small');
+  detail.textContent = quest.tip;
+  row.append(title, result, detail);
+  get('quest-list').append(row);
+  return result;
+});
+
+const laneRows = SIEGE_LANES.map((lane) => {
+  const row = document.createElement('div');
+  row.className = 'lane-state';
+  const title = document.createElement('strong');
+  title.textContent = lane.name;
+  const our = document.createElement('span');
+  our.className = 'ember-color';
+  const their = document.createElement('span');
+  their.className = 'ash-color';
+  row.append(title, our, their);
+  get('lane-list').append(row);
+  return { our, their };
+});
+
+const targetPortrait = get<HTMLCanvasElement>('target-portrait');
+const targetMeters = get('target-meters');
+const targetLabel = get('target-label');
+const targetDisposition = get('target-disposition');
+const attackButton = button('auto-attack');
+let portraitFor: SceneTarget | null = null;
+
+function selectedTarget(): SceneTarget | null {
+  return selectedLandmark ?? match.target;
+}
+
+function redrawTarget() {
+  const subject = selectedTarget();
+  const fighter = subject && isCombatant(subject) ? subject : null;
+  const disposition = fighter ? dispositionOf(fighter, player) : 'friendly';
+  targetLabel.textContent = subject?.name ?? 'No target selected';
+  targetLabel.style.setProperty('--target-tone', subject ? dispositionColors[disposition] : '');
+  targetDisposition.textContent =
+    fighter && fighter.hp <= 0
+      ? 'Fallen ally'
+      : !subject
+        ? ''
+        : disposition === 'neutral' && fighter?.provoked.has(player.id)
+          ? 'Neutral · Provoked'
+          : disposition === 'friendly'
+            ? 'Friendly'
+            : disposition === 'neutral'
+              ? 'Neutral'
+              : 'Hostile';
+  const burns = fighter?.weaponBurns.get(player)?.stacks;
+  if (burns) targetDisposition.textContent += ' · Burn ×' + burns;
+  if (fighter && fighter.hexUntil > match.time) targetDisposition.textContent += ' · Hexed';
+  targetPortrait.hidden = targetMeters.hidden = !subject;
+  if (subject && portraitFor !== subject) {
+    portraitFor = subject;
+    targetPortrait.style.setProperty('--target-tone', dispositionColors[disposition]);
+    drawTargetPortrait(targetPortrait, subject, disposition);
+  }
+  const hp = Math.ceil(fighter?.hp ?? 0);
+  const maxHp = Math.ceil(fighter?.maxHp ?? 1);
+  paintBar(
+    get('target-hp-fill'),
+    hp,
+    maxHp,
+    get('target-health'),
+    fighter ? hp + ' / ' + maxHp + ' HP' : 'Noncombatant',
+  );
+  const level = fighter?.kind === 'hero' ? fighter.progress : null;
+  const xp = level ? level.xp : fighter && !match.practice ? defeatRewards(fighter).xp : 0;
+  const maxXp = level && level.level < MAX_LEVEL ? xpNeeded(level.level) : Math.max(1, xp);
+  paintBar(
+    get('target-xp-fill'),
+    xp,
+    maxXp,
+    get('target-experience'),
+    level
+      ? level.level === MAX_LEVEL
+        ? 'Max level'
+        : 'Level ' + level.level + ' · ' + xp + ' / ' + maxXp + ' XP'
+      : xp
+        ? xp + ' XP reward'
+        : 'No XP',
+  );
+  const attackable = fighter !== null && match.canAttack(player, fighter);
+  attackButton.hidden = !attackable;
+  attackButton.disabled = mode !== 'running' || !attackable;
+  attackButton.setAttribute('aria-pressed', String(match.autoAttacking));
+  attackButton.textContent = !match.autoAttacking
+    ? 'Auto-attack'
+    : fighter && distance(player, fighter) > AUTO_ATTACK_RANGE
+      ? 'Stop attacking · Out of range'
+      : 'Stop attacking';
+}
+
+function setSceneTarget(subject: SceneTarget | null, resetCycle = true) {
+  if (resetCycle) targetCycleOrigin = null;
+  if (subject !== selectedTarget()) feedbackUntil = 0;
+  const fighter = subject && isCombatant(subject) ? subject : null;
+  selectedLandmark = subject && !isCombatant(subject) ? subject : null;
+  match.selectTarget(fighter);
+  field.draw(match, selectedLandmark);
+  refresh();
+}
+
+function cycleTarget(reverse: boolean) {
+  const current = selectedTarget();
+  const radius = 240;
+  if (!targetCycleOrigin || !current || distance(targetCycleOrigin, current) > radius) {
+    const point = current ?? player;
+    targetCycleOrigin = { x: point.x, y: point.y };
+  }
+  const origin = targetCycleOrigin;
+  const candidates = [
+    ...match.fighters.filter(
+      (fighter) =>
+        fighter !== player &&
+        (fighter.hp > 0 ||
+          (fighter.kind === 'hero' &&
+            fighter.side === player.side &&
+            fighter.respawnAt > match.time)),
+    ),
+    ...campaign.landmarks,
+  ]
+    .filter((candidate) => distance(candidate, origin) <= radius)
+    .sort((one, two) => distance(one, origin) - distance(two, origin));
+  if (!candidates.length || (candidates.length === 1 && candidates[0] === current)) return false;
+  const currentIndex = current ? candidates.indexOf(current) : -1;
+  const index =
+    currentIndex === -1
+      ? reverse
+        ? candidates.length - 1
+        : 0
+      : (currentIndex + (reverse ? -1 : 1) + candidates.length) % candidates.length;
+  setSceneTarget(candidates[index], false);
+  return true;
+}
+
+function toggleAutoAttack() {
+  if (mode !== 'running') return;
+  if (!match.toggleAutoAttack()) {
+    ui.feedback.textContent = selectedTarget()
+      ? 'That target cannot be attacked.'
+      : 'Left-click a target first.';
+    feedbackUntil = match.time + 2.5;
+  } else {
+    feedbackUntil = 0;
+  }
+  refresh();
+}
+
+function refreshRegion() {
+  const siege = match.region === 'skirmish';
+  get('area-mode').textContent = siege
+    ? 'SKIRMISH INSTANCE'
+    : match.practice
+      ? 'PRACTICE'
+      : 'OPEN WORLD';
+  get('area-name').textContent = siege
+    ? 'Siege of the Old Causeway'
+    : match.practice
+      ? 'Training Yard'
+      : 'Riftwood Frontier';
+  get('area-description').textContent = siege
+    ? 'Break all three enemy towers in one lane, then hold the enemy base to win.'
+    : match.practice
+      ? 'Use your new abilities on practice targets. Leaving restores your original hero.'
+      : 'Explore the frontier, train near Rowan, or enter a skirmish at the Causeway Gate.';
+  get('world-head').hidden = siege;
+  get('siege-head').hidden = !siege;
+  get('quest-panel').hidden = siege || match.practice;
+  get('siege-panel').hidden = !siege;
+  get('party').hidden = !siege;
+  get('shop-panel').hidden = !siege;
+  get('leave-training').hidden = !match.practice;
+  get('leave-siege').hidden = !siege || mode === 'results';
+  redrawTarget();
+  const nearby = selectedLandmark ?? campaign.nearbyLandmark();
+  const interactButton = button('interact');
+  interactButton.hidden = siege || !nearby;
+  interactButton.disabled =
+    !nearby || distance(player, nearby) > INTERACT_RANGE || player.hp <= 0 || mode !== 'running';
+  interactButton.textContent = !nearby
+    ? 'Interact'
+    : nearby.kind === 'portal'
+      ? 'Enter Skirmish · F'
+      : nearby.kind === 'quest'
+        ? 'Talk to Rowan · F'
+        : nearby.kind === 'training'
+          ? 'Training Yard · F'
+          : 'Inspect · F';
+  if (siege) {
+    laneRows.forEach(({ our, their }, index) => {
+      our.textContent = match.towersLeft('ember', index) + '/3';
+      their.textContent = match.towersLeft('ash', index) + '/3';
+    });
+    const status = get('capture-message');
+    status.textContent =
+      match.capture.ash > 0
+        ? 'Capturing the Ash base · ' +
+          Math.min(100, Math.floor((100 * match.capture.ash) / CAPTURE_SECONDS)) +
+          '%'
+        : match.capture.ember > 0
+          ? 'Enemy capturing your base · ' +
+            Math.min(100, Math.floor((100 * match.capture.ember) / CAPTURE_SECONDS)) +
+            '%'
+          : match.baseExposed('ash')
+            ? 'Enemy base exposed. Clear its defenders and hold the circle for 5 seconds.'
+            : match.baseExposed('ember')
+              ? 'Your base is exposed. Keep an ally inside the circle to contest it.'
+              : 'Destroy all 3 towers in the same enemy lane to expose the Ash base.';
+  } else {
+    campaign.quests.forEach((quest, index) => {
+      questRows[index].textContent =
+        quest.stage === 'available'
+          ? 'Available from Rowan'
+          : quest.stage === 'ready'
+            ? 'Return to Rowan'
+            : quest.stage === 'complete'
+              ? 'Complete'
+              : quest.count + ' / ' + quest.goal;
+    });
   }
 }
 
 function refresh() {
+  refreshRegion();
   refreshParty();
   refreshShop();
   ui.clock.textContent = clock(match.time);
@@ -415,6 +841,14 @@ function refresh() {
   ui.relics.textContent = numeric.format(player.relics);
   const isMax = progress.level === MAX_LEVEL;
   ui.level.textContent = isMax ? `MAX LEVEL · ${MAX_LEVEL}` : `LEVEL ${progress.level}`;
+  const role = classStats(player.classId, progress.level, player.damageFocus);
+  const roleNote =
+    player.classId === 'tank'
+      ? ' · ' + Math.round(role.mitigation * 100) + '% mitigation'
+      : player.classId === 'warden'
+        ? ' · ' + Math.round(role.spellCrit * 100) + '% spell crit'
+        : '';
+  get('class-stat').textContent = role.value + ' ' + role.primary + roleNote;
   const hp = Math.ceil(player.hp);
   const maxHp = Math.ceil(player.maxHp);
   paintBar(ui.hp, hp, maxHp, ui.hpText, `${numeric.format(hp)} / ${numeric.format(maxHp)}`);
@@ -427,9 +861,15 @@ function refresh() {
     isMax ? 'MAX LEVEL' : `${progress.xp} / ${needed} XP`,
   );
   skills.forEach(({ skill, cooldown }, index) => {
+    const ability = effectiveAbility(progress, player.classId, index);
+    skill.title = `${ability.name} (${ability.key})
+${abilityHint(ability)}
+${ability.cooldown}s cooldown`;
     const seconds = Math.max(0, player.cooldown[index] - match.time);
-    cooldown.textContent = seconds > 0 ? Math.ceil(seconds).toString() : '';
-    skill.disabled = mode !== 'running' || player.hp <= 0 || seconds > 0;
+    const casting = match.windup?.slot === index;
+    cooldown.textContent = casting ? 'Casting' : seconds > 0 ? Math.ceil(seconds).toString() : '';
+    skill.classList.toggle('casting', casting);
+    skill.disabled = mode !== 'running' || player.hp <= 0 || seconds > 0.25;
   });
   ui.feedback.hidden = match.time >= feedbackUntil || player.hp <= 0 || mode !== 'running';
   const fallen = player.fallen;
@@ -449,6 +889,7 @@ function refresh() {
 }
 
 function useSignals(signals: Signal[]) {
+  campaign.receive(signals);
   for (const event of signals) {
     switch (event.type) {
       case 'kill':
@@ -508,17 +949,61 @@ function useSignals(signals: Signal[]) {
           'special',
         );
         break;
+      case 'tower':
+        announce(
+          (event.target?.side === 'ash' ? 'Enemy ' : 'Allied ') + event.target?.name + ' fell.',
+          'special',
+        );
+        break;
+      case 'victory': {
+        const win = event.winner === 'ember';
+        get('result-title').textContent = win ? 'Causeway captured' : 'The Guard fell';
+        get('result-reward').textContent = win
+          ? '+' +
+            SIEGE_REWARD.gold +
+            ' gold, +' +
+            SIEGE_REWARD.xp +
+            ' XP, +' +
+            SIEGE_REWARD.relics +
+            ' relics, and ' +
+            SIEGE_REWARD.item +
+            '.'
+          : 'Ash Covenant captured your base. Return to the frontier with your earned loot and experience.';
+        setMode('results');
+        break;
+      }
+      case 'resurrect':
+        announce(
+          (event.actor === player ? 'You' : event.actor?.name) +
+            ' raised ' +
+            (event.target === player ? 'you' : event.target?.name) +
+            ' with Last Light.',
+          'special',
+        );
+        break;
       case 'healed':
         announce(`${event.actor?.name} restored ${event.amount} of your health.`, 'good');
         break;
       case 'respawn':
-        announce('Returned at the Ember Guard shrine.');
+        announce(
+          match.region === 'frontier'
+            ? 'Returned to the frontier outpost.'
+            : 'Returned at the Ember Guard base.',
+        );
         break;
       case 'hint':
         ui.feedback.textContent =
           event.hint === 'range'
             ? 'Target is out of range.'
-            : 'Move into range of an enemy or select one on the map.';
+            : event.hint === 'heal-range'
+              ? 'Select a living ally in healing range.'
+              : event.hint === 'fallen-ally'
+                ? 'Last Light requires a fallen ally in range.'
+                : event.hint === 'health-cost'
+                  ? 'You need more health to cast that.'
+                  : event.hint === 'friendly'
+                    ? 'Friendly targets cannot be attacked.'
+                    : 'Click an enemy or a neutral creature to select it.';
         feedbackUntil = match.time + 2.2;
         break;
     }
@@ -528,128 +1013,122 @@ function useSignals(signals: Signal[]) {
 function setMode(next: typeof mode) {
   mode = next;
   keys.clear();
-  match.moving.x = match.moving.y = 0;
+  match.clearCommands();
   ui.startScreen.hidden = mode !== 'ready';
   ui.pauseScreen.hidden = mode !== 'paused';
-  if (mode !== 'running') cancelDrag();
-  ui.pause.disabled = mode === 'ready';
+  get('result-screen').hidden = mode !== 'results';
+  ui.pause.disabled = mode === 'ready' || mode === 'results';
   ui.pause.textContent = mode === 'paused' ? 'Resume' : 'Pause';
   ui.status.textContent =
-    mode === 'ready' ? 'Skirmish ready' : mode === 'paused' ? 'Paused' : 'Skirmish live';
+    mode === 'ready'
+      ? 'Choose your class'
+      : mode === 'paused'
+        ? 'Paused'
+        : mode === 'results'
+          ? 'Skirmish complete'
+          : match.region === 'frontier'
+            ? match.practice
+              ? 'Practicing'
+              : 'Exploring'
+            : 'Skirmish live';
   refresh();
 }
 
 function cast(index: number) {
-  if (mode === 'running') match.cast(index);
+  if (mode !== 'running') return;
+  match.commandCast(index);
   useSignals(match.signals.splice(0));
   refresh();
 }
 
 function moveKeys() {
-  match.moving.x = Number(keys.has('ArrowRight')) - Number(keys.has('ArrowLeft'));
-  match.moving.y = Number(keys.has('ArrowDown')) - Number(keys.has('ArrowUp'));
+  match.moving.x =
+    Number(keys.has('ArrowRight') || keys.has('d')) -
+    Number(keys.has('ArrowLeft') || keys.has('a'));
+  match.moving.y =
+    Number(keys.has('ArrowUp') || keys.has('w')) - Number(keys.has('ArrowDown') || keys.has('s'));
+}
+
+function switchRegion() {
+  match = campaign.world;
+  selectedLandmark = null;
+  targetCycleOrigin = null;
+  stepBudget = 0;
+  lastUi = lastPaint = -1;
+  setMode('running');
+  showControlledHero();
+  field.canvas.focus({ preventScroll: true });
+}
+
+function interact() {
+  if (mode !== 'running' || match.region !== 'frontier') return;
+  const message = campaign.interact(selectedLandmark ?? undefined);
+  if (campaign.world !== match) switchRegion();
+  announce(message, 'special');
+  ui.feedback.textContent = message;
+  feedbackUntil = match.time + 3.4;
+  useSignals(match.signals.splice(0));
+  refresh();
+}
+
+function leave() {
+  if (!campaign.leave()) return;
+  switchRegion();
+  announce('Returned to Riftwood Frontier.', 'special');
 }
 
 button('start').addEventListener('click', () => {
   setMode('running');
   field.canvas.focus({ preventScroll: true });
-  announce(`You entered the skirmish as the ${heroClasses[player.classId].name}.`);
+  announce('Welcome to Riftwood. Talk to Marshal Rowan for your first quests.');
 });
 ui.pause.addEventListener('click', () => setMode(mode === 'running' ? 'paused' : 'running'));
-button('resume').addEventListener('click', () => setMode('running'));
-const selectionBox = get('selection-box');
-let drag: { id: number; start: Point; clientX: number; clientY: number; boxed: boolean } | null =
-  null;
-
-function cancelDrag() {
-  drag = null;
-  selectionBox.hidden = true;
-}
-
-function bounds(a: Point, b: Point) {
-  return {
-    left: Math.min(a.x, b.x),
-    top: Math.min(a.y, b.y),
-    right: Math.max(a.x, b.x),
-    bottom: Math.max(a.y, b.y),
-  };
-}
-
-function showDrag(point: Point) {
-  if (!drag) return;
-  const box = bounds(drag.start, point);
-  selectionBox.style.left = `${(100 * box.left) / WIDTH}%`;
-  selectionBox.style.top = `${(100 * box.top) / HEIGHT}%`;
-  selectionBox.style.width = `${(100 * (box.right - box.left)) / WIDTH}%`;
-  selectionBox.style.height = `${(100 * (box.bottom - box.top)) / HEIGHT}%`;
-  selectionBox.hidden = false;
-}
-
-field.canvas.addEventListener('pointerdown', (event) => {
-  if (event.button !== 0 || mode !== 'running' || drag) return;
-  const start = field.point(event);
-  drag = {
-    id: event.pointerId,
-    start,
-    clientX: event.clientX,
-    clientY: event.clientY,
-    boxed: false,
-  };
+button('resume').addEventListener('click', () => {
+  setMode('running');
   field.canvas.focus({ preventScroll: true });
-  field.canvas.setPointerCapture(event.pointerId);
 });
-field.canvas.addEventListener('pointermove', (event) => {
-  const point = field.point(event);
-  if (drag?.id === event.pointerId) {
-    drag.boxed ||= Math.hypot(event.clientX - drag.clientX, event.clientY - drag.clientY) >= 6;
-    if (drag.boxed) showDrag(point);
-    return;
-  }
-  match.aim = point;
-});
-field.canvas.addEventListener('pointerup', (event) => {
-  if (!drag || drag.id !== event.pointerId || mode !== 'running') return;
-  const point = field.point(event);
-  const { start, boxed } = drag;
-  cancelDrag();
-  if (boxed) {
-    const { left, top, right, bottom } = bounds(start, point);
-    const heroes = match.party.filter(
-      (hero) => hero.x >= left && hero.x <= right && hero.y - 12 >= top && hero.y - 12 <= bottom,
-    );
-    if (match.selectGroup(heroes)) {
-      keys.clear();
-      moveKeys();
-      showControlledHero();
+button('interact').addEventListener('click', interact);
+attackButton.addEventListener('click', toggleAutoAttack);
+button('leave-siege').addEventListener('click', leave);
+button('leave-training').addEventListener('click', leave);
+button('return-frontier').addEventListener('click', leave);
+field.canvas.addEventListener('contextmenu', (event) => event.preventDefault());
+field.canvas.addEventListener('pointerdown', (event) => {
+  if (mode !== 'running') return;
+  if (event.button === 2) {
+    event.preventDefault();
+    field.canvas.focus({ preventScroll: true });
+    const hit = field.pick(event);
+    const point = field.groundAt(event);
+    keys.clear();
+    moveKeys();
+    if (hit && isCombatant(hit) && match.canAttack(player, hit)) {
+      setSceneTarget(hit);
+      match.engage(hit);
+    } else if (point) {
+      match.walkTo(point);
     }
+    refresh();
     return;
   }
-  const fighter = field.fighterAt(match, point);
-  if (fighter && match.party.includes(fighter)) {
-    selectHero(fighter);
-    return;
-  }
-  match.aim = point;
-  match.playerOrder(point, fighter && match.hostile(player, fighter) ? fighter : null);
+  if (event.button !== 0) return;
+  field.canvas.focus({ preventScroll: true });
+  setSceneTarget(field.pick(event));
 });
-field.canvas.addEventListener('pointercancel', cancelDrag);
-field.canvas.addEventListener('lostpointercapture', cancelDrag);
 document.addEventListener('keydown', (event) => {
   if (event.altKey || event.ctrlKey || event.metaKey) return;
   const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
-  if (key === 'Escape' && mode !== 'ready' && !event.repeat) {
+  if (key === 'Escape' && (mode === 'running' || mode === 'paused') && !event.repeat) {
     setMode(mode === 'running' ? 'paused' : 'running');
     return;
   }
   if (mode !== 'running') return;
-  if (
-    key === 'Tab' &&
-    document.activeElement === field.canvas &&
-    (match.selection.filter((hero) => hero.hp > 0).length > 1 ||
-      (player.hp <= 0 && match.selection.some((hero) => hero.hp > 0)))
-  ) {
-    event.preventDefault();
-    if (!event.repeat && match.cycleHero(event.shiftKey)) {
+  if (key === 'Tab' && document.activeElement === field.canvas) {
+    if (!event.repeat && cycleTarget(event.shiftKey)) event.preventDefault();
+    return;
+  }
+  if ((key === '[' || key === ']') && match.region === 'skirmish' && !event.repeat) {
+    if (match.cycleHero(key === '[')) {
       keys.clear();
       showControlledHero();
     }
@@ -660,6 +1139,7 @@ document.addEventListener('keydown', (event) => {
     keys.add(key);
     moveKeys();
   }
+  if (key === 'f' && !event.repeat) interact();
   const index = skillKeys.indexOf(key);
   if (index >= 0 && !event.repeat) cast(index);
   const itemSlot = itemShop.findIndex((item) => 'key' in item && item.key === key);
@@ -695,13 +1175,12 @@ function frame(now: number) {
     lastUi = match.time;
   }
   if (lastPaint !== match.time) {
-    field.draw(match);
+    field.draw(match, selectedLandmark);
     lastPaint = match.time;
   }
   lastFrame = now;
   requestAnimationFrame(frame);
 }
-get('goal-level').textContent = numeric.format(MAX_LEVEL);
-announce('Your allies are ready. The Causeway is contested.');
+announce('Speak with Rowan at the Riftwood outpost.');
 showClass(player.classId);
 requestAnimationFrame(frame);

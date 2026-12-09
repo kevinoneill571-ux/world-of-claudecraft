@@ -10,27 +10,30 @@
 <body>
 <header class="masthead">
   <div class="masthead-inner">
-    <div class="brand"><span class="seal" aria-hidden="true"><i></i></span><div><strong>LAST CAUSEWAY</strong><small>EMBER GUARD SKIRMISH</small></div></div>
-    <div class="match-meta"><span class="live-dot"></span><span id="session-status">Skirmish ready</span><span class="separator"></span><time id="match-clock">00:00</time></div>
+    <div class="brand"><span class="seal" aria-hidden="true"><i></i></span><div><strong>LAST CAUSEWAY</strong><small>RIFTWOOD CAMPAIGN</small></div></div>
+    <div class="match-meta"><span class="live-dot"></span><span id="session-status">Choose your class</span><span class="separator"></span><time id="match-clock">00:00</time></div>
     <button type="button" class="quiet" id="pause" disabled>Pause</button>
   </div>
 </header>
 <main>
   <section class="brief">
-    <div><div class="kicker">LOCAL SKIRMISH</div><h1>The Last Causeway</h1></div>
-    <p>Lead a tank, healer, and damage hero. Reach level <span id="goal-level">12</span> and shape your build along the way.</p>
+    <div><div class="kicker" id="area-mode">OPEN WORLD</div><h1 id="area-name">Riftwood Frontier</h1></div>
+    <p id="area-description">Explore the frontier, take contracts from Rowan, or enter a skirmish at the Causeway Gate.</p>
   </section>
   <div class="layout">
-    <section class="field-panel" aria-label="Skirmish">
-      <div class="field-head">
+    <section class="field-panel" aria-label="Game world">
+      <div class="world-head" id="world-head"><span class="badge"></span> Riftwood Outpost</div>
+      <div class="field-head" id="siege-head" hidden>
         <div class="faction ember"><span class="badge"></span> Ember Guard</div>
         <div class="score"><span id="ember-score">0</span><i>:</i><span id="ash-score">0</span></div>
         <div class="faction ash">Ash Covenant <span class="badge"></span></div>
       </div>
       <div class="field" id="field">
-        <canvas id="battlefield" tabindex="0" aria-label="Battlefield. Left-click a hero or left-drag a box to select. Tab cycles the selected heroes. Click an enemy to attack or the ground to move."></canvas>
-        <div class="selection-box" id="selection-box" aria-hidden="true" hidden></div>
-        <div class="field-note"><span></span><b>THE CAUSEWAY</b><small>CONTESTED LANE</small></div>
+        <canvas id="battlefield" tabindex="0" aria-label="Third-person game view. Right-click ground to move or an enemy to engage. Left-click to select. WASD or arrow keys also move and turn."></canvas>
+        <section class="map-panel" aria-label="Minimap">
+          <div><b>Minimap</b><span>N</span></div>
+          <canvas id="minimap" width="260" height="176" aria-label="North-up map of the current region"></canvas>
+        </section>
         <p id="feedback" class="feedback" aria-live="polite" hidden></p>
         <div class="cover" id="start-screen">
           <div class="modal-card roster-card">
@@ -38,8 +41,13 @@
             <h2>Choose your class</h2>
             <fieldset class="class-choices" id="class-choices" aria-label="Classes"></fieldset>
             <p class="class-summary" id="class-summary" aria-live="polite"></p>
+            <fieldset class="damage-focus" id="damage-focus">
+              <legend>Damage stat</legend>
+              <button type="button" id="focus-intellect" aria-pressed="true">Intellect</button>
+              <button type="button" id="focus-agility" aria-pressed="false">Agility</button>
+            </fieldset>
             <ul class="class-abilities" id="class-abilities" aria-label="Core ability preview"></ul>
-            <button type="button" class="primary" id="start">Enter the skirmish <span aria-hidden="true">→</span></button>
+            <button type="button" class="primary" id="start">Enter Riftwood <span aria-hidden="true">→</span></button>
           </div>
         </div>
         <div class="cover" id="death-screen" hidden>
@@ -50,13 +58,34 @@
           </div>
         </div>
         <div class="cover" id="pause-screen" hidden>
-          <div class="modal-card"><div class="kicker">SKIRMISH PAUSED</div><h2>Take a breath</h2><button type="button" class="primary" id="resume">Resume skirmish <span aria-hidden="true">→</span></button></div>
+          <div class="modal-card"><div class="kicker">GAME PAUSED</div><h2>Take a breath</h2><button type="button" class="primary" id="resume">Resume game <span aria-hidden="true">→</span></button></div>
         </div>
+        <div class="cover" id="result-screen" hidden>
+          <div class="modal-card"><div class="kicker">SKIRMISH COMPLETE</div><h2 id="result-title">Skirmish complete</h2>
+            <p id="result-reward"></p><button type="button" class="primary" id="return-frontier">Return to Riftwood</button>
+          </div>
+        </div>
+      </div>
+      <div class="target-strip">
+        <section class="target-frame" aria-label="Selected target">
+          <canvas id="target-portrait" width="160" height="160" aria-label="Target portrait" hidden></canvas>
+          <div class="target-readout">
+            <div class="target-heading"><strong id="target-label">No target selected</strong><span id="target-disposition"></span></div>
+            <div class="target-meters" id="target-meters" hidden>
+              <div class="bar target-hp"><meter aria-label="Target health" min="0" max="1" value="0"></meter><div id="target-hp-fill" aria-hidden="true"></div><span id="target-health" aria-hidden="true"></span></div>
+              <div class="bar target-xp"><meter aria-label="Target experience" min="0" max="1" value="0"></meter><div id="target-xp-fill" aria-hidden="true"></div><span id="target-experience" aria-hidden="true"></span></div>
+            </div>
+          </div>
+        </section>
+        <button type="button" class="quiet" id="auto-attack" hidden>Auto-attack</button>
+        <button type="button" class="quiet" id="interact" hidden>Interact</button>
+        <button type="button" class="quiet" id="leave-training" hidden>Leave Training</button>
+        <button type="button" class="quiet" id="leave-siege" hidden>Return to Frontier</button>
       </div>
       <section class="party-strip" id="party" aria-label="Party"></section>
       <div class="hud">
         <div class="vitals">
-          <div class="vitals-title"><div class="mini-crest" aria-hidden="true">✦</div><div><strong id="class-name">Causeway Warden</strong><small id="level-label">LEVEL 1</small></div></div>
+          <div class="vitals-title"><div class="mini-crest" aria-hidden="true">✦</div><div><strong id="class-name">Causeway Warden</strong><small id="level-label">LEVEL 1</small><span id="class-stat" class="class-stat"></span></div></div>
           <div class="bar health"><meter aria-label="Health" min="0" max="400" value="400"></meter><div id="health-fill" aria-hidden="true"></div><span id="health-text" aria-hidden="true"></span></div>
           <div class="bar experience"><meter aria-label="Experience" min="0" max="75" value="0"></meter><div id="xp-fill" aria-hidden="true"></div><span id="xp-text" aria-hidden="true"></span></div>
         </div>
@@ -67,17 +96,37 @@
         </div>
       </div>
       <section class="item-tray" id="item-tray" aria-label="Item abilities" hidden></section>
-      <div class="controls"><span><kbd>Left click</kbd> Select, move, or attack</span><span><kbd>Left drag</kbd> Box-select</span><span><kbd>Tab</kbd> Cycle selection</span><span><kbd>↑ ↓ ← →</kbd> Move</span><span><kbd>Q W E R</kbd> Cast</span><span><kbd>Esc</kbd> Pause</span></div>
+      <div class="controls"><span><kbd>WASD</kbd> or <kbd>↑ ↓ ← →</kbd> Move / turn</span><span><kbd>Left-click</kbd> Select</span><span><kbd>Right-click</kbd> Move / engage</span><span><kbd>1–4</kbd> Abilities</span><span><kbd>F</kbd> Interact</span><span><kbd>Tab</kbd> Cycle targets</span><span><kbd>Esc</kbd> Pause</span></div>
     </section>
-    <aside class="sidebar" aria-label="Talents">
+    <aside class="sidebar" aria-label="Progress and equipment">
+      <section class="objective-panel" id="quest-panel" aria-labelledby="quests-title">
+        <div class="kicker">RIFTWOOD OUTPOST</div><h2 id="quests-title">Quest Journal</h2>
+        <div id="quest-list"></div>
+      </section>
+      <section class="objective-panel" id="siege-panel" aria-labelledby="siege-title" hidden>
+        <div class="kicker">CAPTURE THE ENEMY BASE</div><h2 id="siege-title">Lane Defenses</h2>
+        <div class="lane-state lane-legend"><span>Lane</span><span>Ours</span><span>Enemy</span></div>
+        <div id="lane-list"></div><p id="capture-message" aria-live="polite"></p>
+      </section>
       <section class="talent-panel">
         <div class="panel-intro"><div><div class="kicker">BUILD YOUR HERO</div><h2>Talent Tree</h2></div><div class="point-counter"><b id="points">0</b><small>POINTS</small></div></div>
-        <p class="tree-rule">Spend a point at each level up. Pick a different talent from your last upgrade.</p>
-        <div class="tree-label">Core abilities</div><div class="talent-list" id="core-talents"></div>
-        <div class="tree-label">Passive abilities</div><div class="talent-list" id="passive-talents"></div>
-        <p class="talent-detail" id="talent-detail" aria-live="polite">Select a talent to see how it works.</p>
+        <fieldset class="tree-tabs" aria-label="Talent tree view">
+          <button id="view-specializations" type="button" aria-pressed="true" aria-controls="specialization-view">Specialize</button>
+          <button id="view-ranks" type="button" aria-pressed="false" aria-controls="rank-view">Ability Ranks</button>
+        </fieldset>
+        <div id="specialization-view">
+          <p class="tree-rule">Choose one path for this hero. Each talent costs one point. New tiers open at levels 4, 7, and 10.</p>
+          <p id="training-note" class="tree-rule" hidden></p>
+          <div id="specialization-tracks" class="specialization-tracks"></div>
+        </div>
+        <div id="rank-view" hidden>
+          <p class="tree-rule">Gain one point per level. Pick a different talent from your last upgrade.</p>
+          <div class="tree-label">Core abilities</div><div class="talent-list" id="core-talents"></div>
+          <div class="tree-label">Passive abilities</div><div class="talent-list" id="passive-talents"></div>
+          <p class="talent-detail" id="talent-detail" aria-live="polite">Select a talent to see how it works.</p>
+        </div>
       </section>
-      <section class="shop-panel" aria-labelledby="shop-title">
+      <section class="shop-panel" id="shop-panel" aria-labelledby="shop-title" hidden>
         <h2 id="shop-title">Secret Shop</h2>
         <p id="shop-status">Move to a gold shop marker to buy gear.</p>
         <div class="shop-list" id="shop-list"></div>
@@ -86,7 +135,7 @@
   </div>
   <div class="subgrid">
     <section class="log-panel"><div class="kicker">FIELD REPORT</div><h2>Combat log</h2><ol id="combat-log" aria-live="polite"></ol></section>
-    <section class="guide-panel"><div class="kicker">FIELD MANUAL</div><h2>Make your death count</h2><p>Damage enemies or support allies in the fight before falling. If an ally finishes an enemy hero within 12 seconds, you gain XP and can return sooner. Falling alone or to wild creatures means a longer respawn. You always keep your gold, relics, and XP.</p><p>Lane creeps award gold and XP. Spend gold at a secret shop beside any lane.</p><p><strong>Class tip</strong> <span id="class-tip"></span></p></section>
+    <section class="guide-panel"><div class="kicker">FIELD MANUAL</div><h2>Make your death count</h2><p>Damage enemies or support allies in the fight before falling. If an ally finishes an enemy hero within 12 seconds, you gain XP and can return sooner. Falling alone or to wild creatures means a longer respawn. You always keep your gold, relics, and XP.</p><p><b class="mob-friendly">Green</b> mobs are friendly. <b class="mob-neutral">Yellow</b> mobs fight back when attacked. <b class="mob-hostile">Red</b> mobs attack when you get close.</p><p><strong>Class tip</strong> <span id="class-tip"></span></p></section>
   </div>
   <footer><span>LAST CAUSEWAY</span><span>Offline playtest · AI allies and rivals</span></footer>
 </main>

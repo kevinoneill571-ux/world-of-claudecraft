@@ -1,554 +1,911 @@
 import { fbm2, Rng } from '../src/sim/rng.ts';
+import { drawCombatArt } from './combat-art.ts';
+import { pointOnGround } from './combat-input.ts';
 import {
+  CAPTURE_RADIUS,
   distance,
-  type Effect,
-  type Fighter,
-  HEIGHT,
-  LANE_Y,
-  LANES,
-  type Match,
+  FRONTIER_LANDMARKS,
+  FRONTIER_START,
+  FRONTIER_TRAILS,
+  JUNGLE_CAMPS,
+  type Landmark,
   type Point,
-  WIDTH,
-} from './match.ts';
+  type Region,
+  routeDistance,
+  SIEGE_LANES,
+  TEAM_BASES,
+  WORLD_HEIGHT,
+  WORLD_WIDTH,
+} from './maps.ts';
+import { dispositionOf, type Effect, type Fighter, type Match } from './match.ts';
+import { dispositionColors } from './target-portrait.ts';
 
-const colors = { ember: '#7ae1bb', ash: '#f27c69', wild: '#d6af70' };
-const effectColor = {
-  hit: '#f8ead1',
-  crit: '#ffd18a',
-  bolt: '#ffac57',
-  burst: '#ffc67d',
-  step: '#a4cfff',
-  ward: '#86e9c7',
-  fall: '#ff9274',
-  heal: '#9eeeca',
-  absorb: '#d6c590',
+const VIEW_WIDTH = 1120;
+const VIEW_HEIGHT = 630;
+const FOCAL = 600;
+const NEAR = 20;
+const TILE = 60;
+const PITCH = 0.31;
+const colors = { ember: '#89dbb0', ash: '#f48d79', wild: '#e2bf84' };
+const effects = {
+  hit: '#f7e5c6',
+  crit: '#ffbd66',
+  bolt: '#f9ba6b',
+  burst: '#ffb45c',
+  step: '#9acfea',
+  ward: '#9be2b8',
+  fall: '#f08675',
+  heal: '#a1fac8',
+  absorb: '#f5d783',
+  cinder: '#ff9b55',
+  ashfall: '#ff883a',
+  firebreak: '#ff9347',
+  rift: '#81baff',
+  growth: '#a5ed9b',
+  swing: '#fff0c4',
+  'shadow-bolt': '#caa9ff',
+  'shadow-field': '#b084f0',
+  radiance: '#ffd1ac',
 };
 
-export class Battlefield {
-  ctx: CanvasRenderingContext2D;
-  canvas: HTMLCanvasElement;
-  terrain = document.createElement('canvas');
+interface Vec3 extends Point {
+  z: number;
+}
+interface ScreenVertex extends Point {
+  depth: number;
+}
+interface ViewPoint {
+  cameraX: number;
+  cameraY: number;
+  depth: number;
+}
+interface Pick {
+  x: number;
+  top: number;
+  bottom: number;
+  width: number;
+  target: Fighter | Landmark;
+}
+interface Prop extends Point {
+  kind: 'pine' | 'rock' | 'house';
+  size: number;
+  tint: number;
+}
+type Color = readonly [number, number, number];
 
-  constructor(canvas: HTMLCanvasElement) {
+export class Battlefield {
+  private ctx: CanvasRenderingContext2D;
+  private map: CanvasRenderingContext2D;
+  private eye = { x: 0, y: 0, z: 82 };
+  private sine = 0;
+  private cosine = 1;
+  private picks: Pick[] = [];
+  private region: Region | undefined;
+  private props: Prop[] = [];
+  private tiles: { x: number; y: number; color: Color }[] = [];
+
+  readonly canvas: HTMLCanvasElement;
+
+  constructor(canvas: HTMLCanvasElement, minimap: HTMLCanvasElement) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d')!;
-    canvas.width = WIDTH * 2;
-    canvas.height = HEIGHT * 2;
-    this.terrain.width = WIDTH;
-    this.terrain.height = HEIGHT;
-    this.paintTerrain();
+    this.map = minimap.getContext('2d')!;
+    canvas.width = VIEW_WIDTH * 2;
+    canvas.height = VIEW_HEIGHT * 2;
   }
 
-  paintTerrain() {
-    const ctx = this.terrain.getContext('2d')!;
-    const rng = new Rng(150887);
-    const image = ctx.createImageData(WIDTH, HEIGHT);
-    for (let y = 0; y < HEIGHT; y++) {
-      for (let x = 0; x < WIDTH; x++) {
-        const shade = fbm2(x / 112, y / 112, 12, 3);
-        const edge = Math.min(1, Math.min(x, WIDTH - x, y, HEIGHT - y) / 145);
-        const grain = rng.next() * 7;
-        const offset = (y * WIDTH + x) * 4;
-        image.data[offset] = 12 + shade * 21 + edge * 8 + grain;
-        image.data[offset + 1] = 24 + shade * 32 + edge * 11 + grain;
-        image.data[offset + 2] = 24 + shade * 23 + edge * 7 + grain;
-        image.data[offset + 3] = 255;
+  draw(world: Match, selected: Landmark | null) {
+    if (world.region !== this.region) this.prepare(world.region);
+    const hero = world.controlled;
+    const heading = world.cameraHeading ?? hero.heading;
+    this.sine = Math.sin(heading);
+    this.cosine = Math.cos(heading);
+    this.eye.x = hero.x - this.sine * 118;
+    this.eye.y = hero.y + this.cosine * 118;
+    this.picks = [];
+
+    const ctx = this.ctx;
+    ctx.setTransform(2, 0, 0, 2, 0, 0);
+    this.sky(heading);
+    this.ground(world.region);
+
+    const visible: { depth: number; paint: () => void }[] = [];
+    const place = (point: Point, paint: () => void) => {
+      const foot = this.transform({ ...point, z: 0 });
+      if (foot.depth > 35 && foot.depth < 1530 && Math.abs(foot.cameraX) < foot.depth * 1.32 + 90) {
+        visible.push({ depth: foot.depth, paint });
       }
-    }
-    ctx.putImageData(image, 0, 0);
-
-    const water = ctx.createLinearGradient(490, 0, 710, 600);
-    water.addColorStop(0, '#2c5554');
-    water.addColorStop(0.48, '#203f44');
-    water.addColorStop(1, '#1e3b42');
-    ctx.beginPath();
-    ctx.moveTo(716, -44);
-    ctx.bezierCurveTo(747, 125, 573, 179, 588, 334);
-    ctx.bezierCurveTo(610, 482, 458, 469, 412, 690);
-    ctx.lineWidth = 102;
-    ctx.strokeStyle = '#34463f';
-    ctx.stroke();
-    ctx.lineWidth = 83;
-    ctx.strokeStyle = water;
-    ctx.stroke();
-
-    for (let i = 0; i < 220; i++) {
-      const y = rng.range(0, HEIGHT);
-      const riverX = 712 - y * 0.39 + Math.sin(y / 58) * 27;
-      const x = riverX + rng.range(-30, 30);
-      if (!ctx.isPointInStroke(x, y)) continue;
-      ctx.save();
-      ctx.fillStyle = rng.chance(0.75) ? '#42717133' : '#75a7a843';
-      ctx.translate(x, y);
-      ctx.rotate(-0.36);
-      ctx.fillRect(-6, 0, rng.range(5, 19), 1);
-      ctx.restore();
-    }
-
-    const lane = (color: string, width: number) => {
-      ctx.beginPath();
-      ctx.moveTo(-20, 383);
-      ctx.bezierCurveTo(207, 307, 263, 419, 445, 351);
-      ctx.bezierCurveTo(622, 289, 746, 364, 871, 339);
-      ctx.bezierCurveTo(979, 312, 1055, 365, 1150, 336);
-      ctx.strokeStyle = color;
-      ctx.lineWidth = width;
-      ctx.stroke();
     };
-    lane('#1a2928', 132);
-    lane('#544e41', 109);
-    lane('#756955', 92);
-    lane('#625947', 86);
+    for (const prop of this.props) {
+      if (world.practice && distance(prop, hero.home) < 220) continue;
+      const dx = prop.x - this.eye.x,
+        dy = prop.y - this.eye.y;
+      const ahead = dx * this.sine - dy * this.cosine;
+      const beside = Math.abs(dx * this.cosine + dy * this.sine);
+      if (ahead < 148 && beside < prop.size + 32) continue;
+      place(prop, () => this.prop(prop));
+    }
+    if (world.region === 'frontier' && !world.practice) {
+      for (const landmark of FRONTIER_LANDMARKS)
+        place(landmark, () => this.landmark(landmark, selected === landmark, world.time));
+    } else if (world.region === 'skirmish') {
+      for (const { shop } of SIEGE_LANES) place(shop, () => this.shop(shop));
+      for (const team of ['ember', 'ash'] as const) {
+        const base = TEAM_BASES[team];
+        place(base, () =>
+          this.base(base, colors[team], world.baseExposed(team), world.capture[team]),
+        );
+      }
+    }
+    for (const fighter of world.fighters) {
+      if (fighter.hp > 0 || fighter.kind === 'tower') {
+        place(fighter, () => this.fighter(fighter, world));
+      } else if (
+        fighter.kind === 'hero' &&
+        fighter.side === world.controlled.side &&
+        fighter !== world.controlled &&
+        fighter.respawnAt > world.time
+      ) {
+        place(fighter, () => this.fallenMarker(fighter, world));
+      }
+    }
+    if (world.destination) this.targetRing(world.destination, 16, '#f3df95');
+    if (world.windup) this.targetRing(world.windup.target ?? hero, 65, '#f5bb82');
+    visible.sort((a, b) => b.depth - a.depth);
+    for (const entry of visible) entry.paint();
+    for (const effect of world.effects) this.effect(effect, world.time);
+    this.minimap(world);
+  }
 
-    for (const { y } of LANES) {
-      if (y === LANE_Y) continue;
+  private prepare(region: Region) {
+    this.region = region;
+    this.tiles = [];
+    const rng = new Rng(region === 'frontier' ? 6017 : 6903);
+    for (let y = -360; y < WORLD_HEIGHT + 360; y += TILE) {
+      for (let x = -360; x < WORLD_WIDTH + 360; x += TILE) {
+        const hill = fbm2(x / 300, y / 300, 29, 3);
+        const grain = rng.range(-3, 3);
+        const color: Color =
+          region === 'frontier'
+            ? [65 + hill * 29 + grain, 80 + hill * 32 + grain, 52 + hill * 18]
+            : [58 + hill * 27 + grain, 76 + hill * 27 + grain, 53 + hill * 22];
+        this.tiles.push({ x, y, color });
+      }
+    }
+    const roads = region === 'frontier' ? FRONTIER_TRAILS : SIEGE_LANES.map((lane) => lane.path);
+    const clearings: readonly Point[] =
+      region === 'frontier'
+        ? [FRONTIER_START, ...FRONTIER_LANDMARKS.filter((landmark) => landmark.kind !== 'training')]
+        : [...Object.values(TEAM_BASES), ...SIEGE_LANES.map((lane) => lane.shop), ...JUNGLE_CAMPS];
+    this.props = [];
+    for (let i = 0; i < 237; i++) {
+      const point = {
+        x: rng.range(28, WORLD_WIDTH - 28),
+        y: rng.range(30, WORLD_HEIGHT - 28),
+      };
+      if (
+        roads.some((road) => routeDistance(point, road) < 48) ||
+        clearings.some((clear) => distance(clear, point) < 86)
+      )
+        continue;
+      this.props.push({
+        ...point,
+        kind: rng.chance(0.8) ? 'pine' : 'rock',
+        size: rng.range(19, 43),
+        tint: rng.next(),
+      });
+    }
+    if (region === 'frontier')
+      this.props.push(
+        { x: 546, y: 821, kind: 'house', size: 38, tint: 0.4 },
+        { x: 680, y: 833, kind: 'house', size: 37, tint: 0.4 },
+        { x: 517, y: 895, kind: 'house', size: 28, tint: 0.4 },
+      );
+  }
+
+  private sky(heading: number) {
+    const ctx = this.ctx;
+    const horizon = VIEW_HEIGHT / 2 - FOCAL * Math.tan(PITCH);
+    const gradient = ctx.createLinearGradient(0, 0, 0, horizon + 135);
+    gradient.addColorStop(0, '#466675');
+    gradient.addColorStop(0.54, '#91a9a0');
+    gradient.addColorStop(0.95, '#d7c69b');
+    gradient.addColorStop(1, '#b7b09c');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+    const sunX = 825 + 205 * Math.sin(heading + 0.8);
+    const glow = ctx.createRadialGradient(sunX, 80, 3, sunX, 80, 113);
+    glow.addColorStop(0, '#ffe2a4b0');
+    glow.addColorStop(1, '#f4cb8700');
+    ctx.fillStyle = glow;
+    ctx.fillRect(sunX - 113, 0, 226, 213);
+    for (let ridge = 0; ridge < 3; ridge++) {
       ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(WIDTH, y);
-      ctx.lineWidth = 32;
-      ctx.strokeStyle = '#1d332e';
-      ctx.stroke();
-      ctx.lineWidth = 25;
-      ctx.strokeStyle = '#514d39';
-      ctx.stroke();
-      ctx.lineWidth = 1;
-      ctx.setLineDash([5, 9]);
-      ctx.strokeStyle = '#84795787';
-      ctx.stroke();
-      ctx.setLineDash([]);
+      ctx.moveTo(0, horizon + 18);
+      for (let x = 0; x <= VIEW_WIDTH + 25; x += 25) {
+        const phase = x / (135 - ridge * 17) + heading * (ridge + 1.2);
+        const altitude =
+          25 + Math.abs(Math.sin(phase) * Math.cos(phase * 0.61 + ridge)) * (51 - ridge * 10);
+        ctx.lineTo(x, horizon + ridge * 10 - altitude);
+      }
+      ctx.lineTo(VIEW_WIDTH, horizon + 26);
+      ctx.closePath();
+      ctx.fillStyle = ['#7c8f88', '#6c8277', '#576d60'][ridge];
+      ctx.fill();
     }
+    ctx.fillStyle = '#777f61';
+    ctx.fillRect(0, horizon + 22, VIEW_WIDTH, VIEW_HEIGHT);
+  }
 
-    ctx.lineWidth = 1;
-    for (let i = 0; i < 1760; i++) {
-      const x = rng.range(0, WIDTH);
-      const y = rng.range(0, HEIGHT);
-      const onLane = Math.abs(y - (349 + Math.sin(x / 143) * 19)) < 39;
-      if (onLane) {
-        ctx.fillStyle = rng.chance(0.4) ? '#a494733a' : '#211f1b25';
-        ctx.fillRect(x, y, rng.range(1, 7), rng.range(1, 3));
-      } else {
-        ctx.strokeStyle = rng.chance(0.65) ? '#687c4544' : '#172e2966';
-        ctx.beginPath();
-        ctx.moveTo(x, y);
-        ctx.lineTo(x + rng.range(-3, 3), y - rng.range(2, 7));
-        ctx.stroke();
+  private transform(v: Vec3): ViewPoint {
+    const dx = v.x - this.eye.x,
+      dy = v.y - this.eye.y,
+      dz = v.z - this.eye.z;
+    const front = dx * this.sine - dy * this.cosine;
+    return {
+      cameraX: dx * this.cosine + dy * this.sine,
+      cameraY: dz * Math.cos(PITCH) + front * Math.sin(PITCH),
+      depth: front * Math.cos(PITCH) - dz * Math.sin(PITCH),
+    };
+  }
+
+  private flatten(p: ViewPoint): ScreenVertex {
+    return {
+      x: VIEW_WIDTH / 2 + (p.cameraX * FOCAL) / p.depth,
+      y: VIEW_HEIGHT / 2 - (p.cameraY * FOCAL) / p.depth,
+      depth: p.depth,
+    };
+  }
+
+  private project(point: Point, z = 0): ScreenVertex | null {
+    const p = this.transform({ ...point, z });
+    return p.depth < NEAR ? null : this.flatten(p);
+  }
+
+  private polygon(vertices: readonly Vec3[], color: string) {
+    const view = vertices.map((vertex) => this.transform(vertex));
+    if (view.every((v) => v.depth < NEAR)) return;
+    const clipped: ViewPoint[] = [];
+    for (let i = 0; i < view.length; i++) {
+      const a = view[i],
+        b = view[(i + 1) % view.length];
+      if (a.depth >= NEAR) clipped.push(a);
+      if (a.depth >= NEAR !== b.depth >= NEAR) {
+        const t = (NEAR - a.depth) / (b.depth - a.depth);
+        clipped.push({
+          depth: NEAR,
+          cameraX: a.cameraX + (b.cameraX - a.cameraX) * t,
+          cameraY: a.cameraY + (b.cameraY - a.cameraY) * t,
+        });
       }
     }
-
-    for (let row = 0; row < 8; row++) {
-      for (let column = 0; column < 15; column++) {
-        const x = 526 + 10 * column + (row % 2) * 5;
-        const y = 308 + 9 * row;
-        ctx.fillStyle = rng.pick(['#777368', '#6c695d', '#868073', '#756f5f', '#817763']);
-        ctx.fillRect(x, y, 9, 8);
-        ctx.fillStyle = '#a398792e';
-        ctx.fillRect(x, y, 9, 1);
-      }
+    const points = clipped.map((vertex) => this.flatten(vertex));
+    if (
+      points.every((p) => p.x < 0) ||
+      points.every((p) => p.x > VIEW_WIDTH) ||
+      points.every((p) => p.y < 0) ||
+      points.every((p) => p.y > VIEW_HEIGHT)
+    )
+      return;
+    const ctx = this.ctx;
+    ctx.beginPath();
+    for (let i = 0; i < points.length; i++) {
+      const { x, y } = points[i];
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
     }
-
-    for (const [centerX, centerY] of [
-      [410, 143],
-      [760, 532],
-    ]) {
-      this.ring(ctx, centerX, centerY, 95, '#9b8a5234', 1.2, [6, 7]);
-      this.ring(ctx, centerX, centerY, 104, '#afa96c21');
-      for (let i = 0; i < 6; i++) {
-        const angle = (i * Math.PI) / 3 + 0.3;
-        this.stone(
-          ctx,
-          centerX + Math.cos(angle) * 104,
-          centerY + Math.sin(angle) * 104,
-          9,
-          '#766d52',
-        );
-      }
-    }
-
-    const foliage = Array.from({ length: 234 }, () => ({
-      x: rng.range(0, WIDTH),
-      y: rng.range(0, HEIGHT),
-      size: rng.range(10, 32),
-    }))
-      .filter(({ x, y }) => {
-        const riverX = 710 - y * 0.43 + Math.sin(y / 63) * 29;
-        return (
-          Math.abs(y - LANE_Y) > 87 &&
-          LANES.every(
-            (route) => Math.abs(y - route.y) > 21 && distance({ x, y }, route.shop) > 31,
-          ) &&
-          Math.abs(x - riverX) > 48 &&
-          distance({ x, y }, { x: 410, y: 143 }) > 113 &&
-          distance({ x, y }, { x: 760, y: 532 }) > 113
-        );
-      })
-      .sort((a, b) => a.y - b.y);
-    for (const tree of foliage) this.tree(ctx, tree.x, tree.y, tree.size, rng);
-
-    this.shrine(ctx, 114, 352, colors.ember);
-    this.shrine(ctx, 998, 349, colors.ash);
-    ctx.strokeStyle = '#c6ae7288';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(11.5, 11.5, WIDTH - 23, HEIGHT - 23);
-    const vignette = ctx.createRadialGradient(
-      WIDTH / 2,
-      HEIGHT / 2,
-      140,
-      WIDTH / 2,
-      HEIGHT / 2,
-      660,
-    );
-    vignette.addColorStop(0, '#080c0c00');
-    vignette.addColorStop(1, '#080c0cc0');
-    ctx.fillStyle = vignette;
-    ctx.fillRect(0, 0, WIDTH, HEIGHT);
-
-    for (const { shop } of LANES) this.shopMarker(ctx, shop.x, shop.y);
-    this.mapName(ctx, 'THORNWOOD', 402, 78);
-    this.mapName(ctx, 'THE CAUSEWAY', 578, 424);
-    this.mapName(ctx, 'THE SUNKEN MIRE', 754, 604);
-  }
-
-  shopMarker(ctx: CanvasRenderingContext2D, x: number, y: number) {
-    this.ring(ctx, x, y, 19, '#e6be7c9c', 1.4, [4, 4]);
-    ctx.fillStyle = '#2a2a21';
-    ctx.fillRect(x - 11, y - 7, 22, 15);
-    ctx.beginPath();
-    ctx.moveTo(x - 14, y - 7);
-    ctx.lineTo(x, y - 19);
-    ctx.lineTo(x + 14, y - 7);
-    ctx.closePath();
-    ctx.fillStyle = '#e1b579';
-    ctx.fill();
-    ctx.fillStyle = '#d6b17a';
-    ctx.fillRect(x - 3, y - 3, 6, 10);
-    this.mapName(ctx, 'SECRET SHOP', x, y + 30);
-  }
-
-  ring(
-    ctx: CanvasRenderingContext2D,
-    x: number,
-    y: number,
-    radius: number,
-    color: string,
-    width = 1,
-    dash: number[] = [],
-  ) {
-    ctx.beginPath();
-    ctx.arc(x, y, Math.max(0, radius), 0, Math.PI * 2);
-    ctx.lineWidth = width;
-    ctx.strokeStyle = color;
-    ctx.setLineDash(dash);
-    ctx.stroke();
-    ctx.setLineDash([]);
-  }
-
-  mapName(ctx: CanvasRenderingContext2D, label: string, x: number, y: number) {
-    ctx.font = '600 12px Georgia';
-    ctx.letterSpacing = '3px';
-    ctx.textAlign = 'center';
-    ctx.fillStyle = '#dacb9e9f';
-    ctx.shadowColor = '#101c17';
-    ctx.shadowBlur = 5;
-    ctx.fillText(label, x, y);
-    ctx.shadowBlur = 0;
-    ctx.letterSpacing = '0px';
-  }
-
-  stone(ctx: CanvasRenderingContext2D, x: number, y: number, size: number, color: string) {
-    ctx.beginPath();
-    ctx.moveTo(x - size, y + size * 0.45);
-    ctx.lineTo(x - size * 0.68, y - size * 0.46);
-    ctx.lineTo(x + size * 0.1, y - size * 0.66);
-    ctx.lineTo(x + size * 0.8, y - size * 0.23);
-    ctx.lineTo(x + size, y + size * 0.43);
     ctx.closePath();
     ctx.fillStyle = color;
     ctx.fill();
   }
 
-  tree(ctx: CanvasRenderingContext2D, x: number, y: number, size: number, rng: Rng) {
-    ctx.fillStyle = '#101d1978';
-    ctx.beginPath();
-    ctx.ellipse(x + size * 0.3, y + 2, size, size * 0.38, 0.18, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#4b4333';
-    ctx.fillRect(x - 2, y - size * 0.9, 4, size);
-    const palette = rng.pick([
-      ['#20352d', '#314b39', '#506347'],
-      ['#243a32', '#34523f', '#496749'],
-      ['#273a30', '#42553a', '#657046'],
-    ]);
-    for (let row = 0; row < 3; row++) {
-      const width = size * (1 - row * 0.2);
-      const bottom = y - size * (0.25 + row * 0.42);
-      const top = bottom - size * 1.12;
-      ctx.beginPath();
-      ctx.moveTo(x, top);
-      ctx.lineTo(x + width, bottom);
-      ctx.quadraticCurveTo(x, bottom + size * 0.28, x - width, bottom);
-      ctx.closePath();
-      ctx.fillStyle = palette[row];
-      ctx.fill();
-      ctx.beginPath();
-      ctx.moveTo(x, top + 4);
-      ctx.lineTo(x, bottom + size * 0.08);
-      ctx.lineTo(x - width, bottom);
-      ctx.fillStyle = '#111f1840';
-      ctx.fill();
-    }
+  private fog(color: Color, depth: number) {
+    const t = Math.max(0, Math.min(0.78, (depth - 260) / 1390));
+    return `rgb(${color.map((v, i) => Math.round(v + ([159, 164, 145][i] - v) * t)).join(',')})`;
   }
 
-  shrine(ctx: CanvasRenderingContext2D, x: number, y: number, color: string) {
-    this.ring(ctx, x, y, 56, `${color}22`, 1.4, [5, 7]);
-    this.ring(ctx, x, y, 44, `${color}66`);
-    const glow = ctx.createRadialGradient(x, y, 4, x, y, 46);
-    glow.addColorStop(0, `${color}65`);
-    glow.addColorStop(1, `${color}00`);
-    ctx.fillStyle = glow;
-    ctx.fillRect(x - 48, y - 48, 96, 96);
-    for (let i = 0; i < 4; i++) {
-      const angle = ((i + 0.5) * Math.PI) / 2;
-      this.stone(ctx, x + Math.cos(angle) * 32, y + Math.sin(angle) * 32, 8, '#8e806a');
-    }
-    ctx.fillStyle = `${color}a5`;
-    ctx.beginPath();
-    ctx.moveTo(x, y - 21);
-    ctx.lineTo(x + 8, y);
-    ctx.lineTo(x, y + 9);
-    ctx.lineTo(x - 8, y);
-    ctx.fill();
-  }
-
-  draw(match: Match) {
+  private ground(region: Region) {
     const ctx = this.ctx;
-    ctx.setTransform(2, 0, 0, 2, 0, 0);
-    ctx.drawImage(this.terrain, 0, 0);
-    if (match.destination) {
-      this.ring(
-        ctx,
-        match.destination.x,
-        match.destination.y,
-        12 + 3 * Math.sin(match.time * 7),
-        '#a0d6b9a1',
-        1.5,
-        [5, 4],
+    const visible = this.tiles
+      .map((tile) => ({
+        tile,
+        depth: this.transform({
+          x: tile.x + TILE / 2,
+          y: tile.y + TILE / 2,
+          z: 0,
+        }).depth,
+      }))
+      .filter(({ depth }) => depth > -45)
+      .sort((a, b) => b.depth - a.depth);
+    for (const { tile, depth } of visible) {
+      const { x, y } = tile,
+        edge = TILE + 0.4;
+      this.polygon(
+        [
+          { x, y, z: 0 },
+          { x: x + edge, y, z: 0 },
+          { x: x + edge, y: y + edge, z: 0 },
+          { x, y: y + edge, z: 0 },
+        ],
+        this.fog(tile.color, depth),
       );
     }
-    if (match.target && match.target.hp > 0)
-      this.ring(ctx, match.target.x, match.target.y + 1, 24, '#f6bd82', 1.6, [5, 3]);
-    for (const fighter of [...match.fighters].sort((a, b) => a.y - b.y)) {
-      if (fighter.hp > 0) this.fighter(fighter, match);
+    if (region === 'frontier') {
+      this.road(
+        [
+          { x: 1310, y: 0 },
+          { x: 1280, y: 340 },
+          { x: 1390, y: 725 },
+          { x: 1330, y: 1180 },
+        ],
+        52,
+        [58, 112, 110],
+      );
     }
-    for (const effect of match.effects) this.effect(effect, match.time);
+    for (const path of region === 'frontier'
+      ? FRONTIER_TRAILS
+      : SIEGE_LANES.map((lane) => lane.path)) {
+      this.road(path, region === 'frontier' ? 25 : 34, [104, 99, 76]);
+      this.road(path, region === 'frontier' ? 19 : 27, [133, 118, 86]);
+    }
+    const shade = ctx.createLinearGradient(0, 0, 0, VIEW_HEIGHT);
+    shade.addColorStop(0, '#2d343808');
+    shade.addColorStop(0.72, '#18231d00');
+    shade.addColorStop(1, '#14221a3b');
+    ctx.fillStyle = shade;
+    ctx.fillRect(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
   }
 
-  fighter(fighter: Fighter, match: Match) {
+  private road(path: readonly Point[], radius: number, color: Color) {
+    for (let i = 1; i < path.length; i++) {
+      const a = path[i - 1],
+        b = path[i],
+        leg = distance(a, b),
+        tiltX = ((b.y - a.y) / leg) * radius,
+        tiltY = ((a.x - b.x) / leg) * radius;
+      const cuts = Math.ceil(leg / 58);
+      for (let part = 0; part < cuts; part++) {
+        const left = part / cuts,
+          right = (part + 1.008) / cuts;
+        const p = { x: a.x + (b.x - a.x) * left, y: a.y + (b.y - a.y) * left };
+        const q = {
+          x: a.x + (b.x - a.x) * right,
+          y: a.y + (b.y - a.y) * right,
+        };
+        this.polygon(
+          [
+            { x: p.x + tiltX, y: p.y + tiltY, z: 0.4 },
+            { x: q.x + tiltX, y: q.y + tiltY, z: 0.4 },
+            { x: q.x - tiltX, y: q.y - tiltY, z: 0.4 },
+            { x: p.x - tiltX, y: p.y - tiltY, z: 0.4 },
+          ],
+          this.fog(color, this.transform({ ...p, z: 0 }).depth),
+        );
+      }
+      this.disc(a, radius, color, 0.45);
+    }
+  }
+
+  private disc(point: Point, radius: number, color: Color, z = 0.2) {
+    const ring = Array.from({ length: 12 }, (_, i) => {
+      const angle = (i * Math.PI) / 6;
+      return {
+        x: point.x + Math.cos(angle) * radius,
+        y: point.y + Math.sin(angle) * radius,
+        z,
+      };
+    });
+    this.polygon(ring, this.fog(color, this.transform({ ...point, z }).depth));
+  }
+
+  private tier(
+    point: Point,
+    radius: number,
+    lowZ: number,
+    topRadius: number,
+    highZ: number,
+    color: Color,
+    sides = 5,
+  ) {
+    const facets = Array.from({ length: sides }, (_, i) => {
+      const a = (Math.PI * 2 * i) / sides + 0.4,
+        b = (Math.PI * 2 * (i + 1)) / sides + 0.4;
+      const edge = (angle: number, r: number, z: number) => ({
+        x: point.x + Math.cos(angle) * r,
+        y: point.y + Math.sin(angle) * r,
+        z,
+      });
+      const vertices = [
+        edge(a, radius, lowZ),
+        edge(b, radius, lowZ),
+        edge(b, topRadius, highZ),
+        edge(a, topRadius, highZ),
+      ];
+      const depth = vertices.reduce((sum, v) => sum + this.transform(v).depth, 0) / 4;
+      const intensity = 0.7 + 0.29 * (0.5 + 0.5 * Math.cos((a + b) / 2 - 0.7));
+      return {
+        vertices,
+        depth,
+        shade: color.map((value) => value * intensity) as unknown as Color,
+      };
+    }).sort((a, b) => b.depth - a.depth);
+    for (const face of facets) this.polygon(face.vertices, this.fog(face.shade, face.depth));
+    if (topRadius > 0) {
+      const roof = Array.from({ length: sides }, (_, i) => {
+        const angle = (Math.PI * 2 * i) / sides + 0.4;
+        return {
+          x: point.x + Math.cos(angle) * topRadius,
+          y: point.y + Math.sin(angle) * topRadius,
+          z: highZ,
+        };
+      });
+      this.polygon(roof, this.fog(color, this.transform({ ...point, z: highZ }).depth));
+    }
+  }
+
+  private prop(prop: Prop) {
+    const { kind, size, tint } = prop;
+    if (kind === 'pine') {
+      this.disc(prop, size * 0.77, [50, 64, 46]);
+      this.tier(prop, size * 0.1, 0, size * 0.08, size * 1.42, [97, 77, 52], 4);
+      const green: Color = [48 + tint * 26, 79 + tint * 23, 58 + tint * 16];
+      for (let i = 0; i < 3; i++)
+        this.tier(
+          prop,
+          size * (0.85 - i * 0.17),
+          size * (0.6 + i * 0.36),
+          0,
+          size * (1.6 + i * 0.38),
+          green,
+          6,
+        );
+    } else if (kind === 'rock') {
+      this.tier(prop, size * 0.52, 0, size * 0.31, size * 0.44, [116, 120, 104], 6);
+    } else {
+      this.disc(prop, size * 1.4, [92, 90, 65]);
+      this.tier(prop, size, 0, size, 44, [154, 140, 105], 4);
+      this.tier(prop, size * 1.17, 43, 2, 75, [114, 72, 53], 4);
+      this.tier({ x: prop.x - 15, y: prop.y - 7 }, 7, 48, 7, 83, [127, 126, 111], 4);
+    }
+  }
+
+  private label(point: ScreenVertex, name: string, color = '#fff2cf', font = 12) {
+    if (point.x < -100 || point.x > VIEW_WIDTH + 100 || point.y < 0 || point.y > VIEW_HEIGHT + 40)
+      return;
     const ctx = this.ctx;
-    const { x, y, kind, side } = fighter;
-    const hue = colors[side];
-    const isHero = kind === 'hero';
-    const isPlayer = fighter === match.controlled;
-    const selected = match.selection.includes(fighter);
-    const tank = isHero && fighter.classId === 'tank';
-    const healer = isHero && fighter.classId === 'healer';
-    const size = kind === 'elite' ? 19 : isHero ? 13 : kind === 'creep' ? 9 : 12;
-    const pulse = Math.sin(match.time * 6 + fighter.id) * 1.1;
-    ctx.fillStyle = '#030b0bd0';
-    ctx.beginPath();
-    ctx.ellipse(x + 2, y + 2, size + 8, size * 0.48, 0, 0, Math.PI * 2);
-    ctx.fill();
-    this.ring(
-      ctx,
-      x,
-      y - 1,
-      isPlayer ? 22 : size + 4,
-      isPlayer ? '#f0cf86' : selected ? '#9eeeca' : hue + '60',
-      selected ? 2 : 1,
+    ctx.font = `650 ${font}px system-ui`;
+    ctx.textAlign = 'center';
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#18231de0';
+    ctx.strokeText(name, point.x, point.y);
+    ctx.fillStyle = color;
+    ctx.fillText(name, point.x, point.y);
+  }
+
+  private targetRing(point: Point, radius: number, tone = '#ffe0a0') {
+    const ctx = this.ctx;
+    const arc = Array.from({ length: 27 }, (_, i) =>
+      this.project(
+        {
+          x: point.x + Math.cos((i * Math.PI) / 13) * radius,
+          y: point.y + Math.sin((i * Math.PI) / 13) * radius,
+        },
+        2,
+      ),
     );
-    if (fighter.guardUntil > match.time) this.ring(ctx, x, y, size + 9, '#afeed9aa', 1);
-    if (fighter.barrier && fighter.barrier.end > match.time)
-      this.ring(ctx, x, y, size + 12, '#eacb8b', 2);
-    if (fighter.stunUntil > match.time) this.ring(ctx, x, y - 17, size + 3, '#f5da91', 1, [3, 3]);
     ctx.save();
-    ctx.translate(x, y - size + pulse);
-    ctx.scale(fighter.face, 1);
-    ctx.strokeStyle = '#131b18';
-    ctx.lineWidth = 2;
-    if (isHero) {
-      ctx.fillStyle = '#263431';
-      ctx.fillRect(-7, 5, 5, 13);
-      ctx.fillRect(3, 5, 5, 13);
+    for (const [color, width] of [
+      ['#2c2317', 5],
+      [tone, 2],
+    ] as const) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
       ctx.beginPath();
-      ctx.moveTo(-7, -10);
-      ctx.lineTo(8, -10);
-      ctx.lineTo(12, 12);
-      ctx.lineTo(-13, 14);
-      ctx.closePath();
-      ctx.fillStyle = tank
-        ? '#7a6942'
-        : healer
-          ? '#abb9a1'
-          : isPlayer
-            ? '#3b746c'
-            : side === 'ash'
-              ? '#7c4240'
-              : '#44684e';
-      ctx.fill();
+      let penDown = false;
+      for (const joint of arc) {
+        if (!joint || joint.depth < 28) {
+          penDown = false;
+          continue;
+        }
+        if (penDown) ctx.lineTo(joint.x, joint.y);
+        else ctx.moveTo(joint.x, joint.y);
+        penDown = true;
+      }
       ctx.stroke();
-      ctx.fillStyle = hue;
-      ctx.fillRect(-9, -5, 16, 4);
-      ctx.fillStyle = '#a4a18a';
-      ctx.fillRect(-5, -16, 10, 9);
-      ctx.fillStyle = '#f6dbad';
-      ctx.fillRect(1, -13, 4, 2);
-      ctx.beginPath();
-      ctx.moveTo(8, 6);
-      ctx.lineTo(healer ? 11 : 20, healer ? -19 : -12);
-      ctx.strokeStyle = isPlayer ? '#f2c783' : hue;
-      ctx.lineWidth = 2.7;
-      ctx.stroke();
-      if (tank) {
+    }
+    ctx.restore();
+  }
+
+  private landmark(scene: Landmark, selected: boolean, time: number) {
+    if (selected) this.targetRing(scene, scene.kind === 'portal' ? 45 : 19);
+    if (scene.kind === 'quest') {
+      this.avatar(scene, 32, '#ccb47a', '#384c3f', false, false);
+    } else if (scene.kind === 'stone' || scene.kind === 'training') {
+      this.tier(scene, 13, 0, 10, 31, [146, 144, 116], 5);
+      this.tier(scene, 10, 31, 4, 42, [179, 172, 130], 5);
+    } else {
+      this.disc(scene, 45, [93, 102, 107]);
+      for (const offset of [-1, 1])
+        this.tier({ x: scene.x + 22 * offset, y: scene.y }, 11, 0, 11, 59, [117, 129, 129], 5);
+      const core = this.project(scene, 37);
+      if (core) {
+        const ctx = this.ctx;
+        const radius = (25 * FOCAL) / core.depth;
+        const halo = ctx.createRadialGradient(core.x, core.y, 1, core.x, core.y, radius * 1.2);
+        halo.addColorStop(0, '#b0eaf3de');
+        halo.addColorStop(0.7, '#519bb4b5');
+        halo.addColorStop(1, '#497ba500');
+        ctx.fillStyle = halo;
+        ctx.fillRect(core.x - radius * 1.2, core.y - radius * 1.2, radius * 2.4, radius * 2.4);
+        ctx.strokeStyle = '#b3e1e2bb';
+        ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.moveTo(-16, -8);
-        ctx.lineTo(-6, -6);
-        ctx.lineTo(-7, 7);
-        ctx.lineTo(-13, 12);
-        ctx.lineTo(-19, 6);
-        ctx.lineTo(-20, -6);
-        ctx.closePath();
-        ctx.fillStyle = '#90835b';
-        ctx.fill();
-        ctx.strokeStyle = '#e2c382';
-        ctx.lineWidth = 1;
+        ctx.ellipse(core.x, core.y, radius * 0.68, radius * 1.17, time * 0.13, 0, Math.PI * 2);
         ctx.stroke();
       }
-      if (healer) {
-        ctx.beginPath();
-        ctx.arc(11, -19, 3, 0, Math.PI * 2);
-        ctx.fillStyle = '#b9f4d4';
-        ctx.fill();
-      }
-    } else {
-      ctx.fillStyle =
-        kind === 'creep'
-          ? side === 'ember'
-            ? '#629379'
-            : '#a85946'
-          : kind === 'elite'
-            ? '#7c6548'
-            : '#877f66';
-      ctx.beginPath();
-      ctx.moveTo(-size - 5, 8);
-      ctx.lineTo(-size, -3);
-      ctx.lineTo(-size * 0.4, -9);
-      ctx.lineTo(size * 0.45, -7);
-      ctx.lineTo(size * 0.67, -13);
-      ctx.lineTo(size + 4, 1);
-      ctx.lineTo(size * 0.5, 9);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = '#c6af80';
-      ctx.fillRect(-size * 0.57, 4, 3, 10);
-      ctx.fillRect(size * 0.31, 4, 3, 10);
-      ctx.fillStyle = '#ffc578';
-      ctx.fillRect(size * 0.7, -3, 3, 2);
     }
-    ctx.restore();
+    const high = scene.kind === 'portal' ? 68 : 48;
+    const top = this.project(scene, high),
+      foot = this.project(scene);
+    if (top && foot) {
+      this.label(
+        top,
+        (scene.kind === 'quest' ? '!  ' : '') + scene.name,
+        selected ? '#fff2bf' : scene.kind === 'quest' ? dispositionColors.friendly : '#f4d48d',
+        14,
+      );
+      this.picks.push({
+        x: top.x,
+        top: top.y - 15,
+        bottom: foot.y + 6,
+        width: Math.max(23, (28 * FOCAL) / top.depth),
+        target: scene,
+      });
+    }
+  }
 
-    const barWidth = isHero ? 58 : 47;
-    const barY = y - size - 26;
-    ctx.fillStyle = '#0b1413';
-    ctx.fillRect(x - barWidth / 2 - 1, barY - 1, barWidth + 2, 6);
-    ctx.fillStyle = hue;
-    ctx.fillRect(x - barWidth / 2, barY, (barWidth * fighter.hp) / fighter.maxHp, 4);
-    ctx.textAlign = 'center';
-    ctx.font = isPlayer ? '700 11px system-ui' : '600 10px system-ui';
-    ctx.shadowBlur = 5;
-    ctx.shadowColor = '#060b0b';
-    ctx.fillStyle = isPlayer ? '#e9fff4' : '#f4e8d4';
-    if (kind !== 'creep' || fighter === match.target) {
-      ctx.fillText(
-        isHero ? `${fighter.name}  ${fighter.progress.level}` : fighter.name,
-        x,
-        barY - 5,
+  private shop(point: Point) {
+    this.tier(point, 28, 0, 28, 27, [155, 128, 85], 4);
+    this.tier(point, 38, 27, 1, 48, [117, 71, 52], 4);
+    const projected = this.project(point, 58);
+    if (projected) this.label(projected, 'Secret Shop', '#f4d48d');
+  }
+
+  private base(point: Point, color: string, open: boolean, capture: number) {
+    this.disc(point, CAPTURE_RADIUS, open ? [115, 107, 77] : [77, 93, 81]);
+    this.tier(point, 58, 0, 51, 11, [128, 131, 113], 8);
+    for (let i = 0; i < 4; i++) {
+      const a = (i * Math.PI) / 2 + 0.72;
+      this.tier(
+        { x: point.x + Math.cos(a) * 40, y: point.y + Math.sin(a) * 40 },
+        10,
+        8,
+        8,
+        43,
+        [144, 146, 129],
+        5,
       );
     }
-    ctx.shadowBlur = 0;
-    if (fighter.burnUntil > match.time) {
-      ctx.fillStyle = '#ffad5b';
-      ctx.fillRect(x + barWidth / 2 + 4, barY, 4, 4);
-    }
+    this.tier(point, 17, 14, 17, 52, open ? [214, 164, 95] : [120, 171, 166], 6);
+    this.tier(point, 17, 52, 0, 75, open ? [247, 199, 125] : [162, 225, 213], 6);
+    const label = this.project(point, 82);
+    if (label)
+      this.label(
+        label,
+        capture > 0 ? 'Capturing…' : open ? 'Base exposed' : 'Base protected',
+        color,
+        13,
+      );
   }
 
-  effect(effect: Effect, time: number) {
+  private fallenMarker(unit: Fighter, world: Match) {
+    const at = this.project(unit, 24);
+    const foot = this.project(unit);
+    if (!at || !foot) return;
+    this.disc(unit, 16, [75, 81, 67]);
+    if (world.target === unit) this.targetRing(unit, 21);
     const ctx = this.ctx;
-    const { x, y, type, amount, origin, radius, stacks } = effect;
-    const remaining = effect.end - time;
-    const color = effectColor[type];
-    ctx.save();
-    ctx.globalAlpha = Math.min(1, remaining * 3.2);
-    if (amount) {
-      ctx.textAlign = 'center';
-      ctx.font = type === 'crit' ? '800 21px Georgia' : '700 15px system-ui';
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = '#18201b';
-      const label =
-        type === 'heal'
-          ? `+${amount}`
-          : type === 'absorb'
-            ? `${amount} blocked`
-            : type === 'crit'
-              ? `${amount}  ×${1 + (stacks ?? 0)}`
-              : String(amount);
-      const textY = y - 40 - (0.7 - remaining) * 29;
-      ctx.strokeText(label, x + 12, textY);
-      ctx.fillStyle = color;
-      ctx.fillText(label, x + 12, textY);
+    const size = Math.max(4, Math.min(13, (7 * FOCAL) / at.depth));
+    ctx.fillStyle = '#c9e9ad';
+    ctx.fillRect(at.x - size / 3, at.y - size, size * 0.67, size * 2);
+    ctx.fillRect(at.x - size, at.y - size / 3, size * 2, size * 0.67);
+    this.label({ ...at, y: at.y - size - 5 }, unit.name + ' · Fallen', '#c6e3ac');
+    this.picks.push({
+      x: at.x,
+      top: at.y - size - 18,
+      bottom: foot.y + 8,
+      width: Math.max(14, size * 2),
+      target: unit,
+    });
+  }
+
+  private fighter(unit: Fighter, world: Match) {
+    const selected = world.target === unit,
+      controlled = unit === world.controlled;
+    const tone = dispositionColors[dispositionOf(unit, world.controlled)];
+    if (selected) this.targetRing(unit, unit.kind === 'tower' ? 31 : 20);
+    if (unit.kind === 'tower') {
+      this.tier(unit, 22, 0, 20, unit.hp > 0 ? 14 : 6, [131, 129, 114], 6);
+      if (unit.hp > 0) {
+        this.tier(unit, 17, 12, 13, 64, [140, 144, 124], 6);
+        this.tier(unit, 22, 63, 22, 77, [168, 165, 142], 6);
+        this.tier(unit, 20, 77, 0, 96, unit.side === 'ash' ? [168, 77, 62] : [77, 143, 120], 6);
+      }
+      if (unit.hp > 0) this.unitLabel(unit, 100, selected, tone);
+      return;
     }
-    if (origin) {
+    const small = unit.kind === 'creep';
+    const hero = unit.kind === 'hero';
+    if (hero) {
+      const cloak =
+        unit.side === 'ash'
+          ? '#783e41'
+          : unit.classId === 'tank'
+            ? '#705b36'
+            : unit.classId === 'healer'
+              ? '#496f66'
+              : '#31594e';
+      this.avatar(unit, 39, colors[unit.side], cloak, controlled, false);
+    } else {
+      this.animal(unit, unit.kind === 'elite' ? 27 : small ? 16 : 22, tone);
+    }
+    if (!controlled)
+      this.unitLabel(unit, hero ? 47 : small ? 25 : 35, selected, tone, !small || selected);
+  }
+
+  private avatar(
+    point: Point,
+    height: number,
+    tint: string,
+    cloak: string,
+    controlled: boolean,
+    selected: boolean,
+  ) {
+    const foot = this.project(point),
+      head = this.project(point, height);
+    if (!foot || !head) return;
+    const ctx = this.ctx,
+      width = (foot.y - head.y) * 0.48,
+      h = foot.y - head.y;
+    if (width < 2) return;
+    ctx.save();
+    ctx.translate(foot.x, foot.y);
+    ctx.fillStyle = '#17261b85';
+    ctx.beginPath();
+    ctx.ellipse(0, 2, width * 0.68, width * 0.21, 0, 0, Math.PI * 2);
+    ctx.fill();
+    if (controlled || selected) {
+      ctx.strokeStyle = selected ? '#ffd082' : '#eed29fbd';
+      ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.moveTo(origin.x, origin.y - 15);
-      ctx.lineTo(x, y - 14);
-      ctx.lineCap = 'round';
-      ctx.shadowColor = color;
-      ctx.shadowBlur = 16;
-      ctx.strokeStyle = color;
-      ctx.lineWidth = Math.max(1, remaining * 13);
+      ctx.ellipse(0, 1, width * 0.79, width * 0.25, 0, 0, Math.PI * 2);
       ctx.stroke();
     }
-    if (radius || type === 'fall') {
-      const size = (radius ?? 33) * (1 - Math.max(0, remaining - 0.08));
-      this.ring(ctx, x, y, size, color, 2.4);
-      this.ring(ctx, x, y, size * 0.83, `${color}6b`, 1.4, [6, 8]);
-      const glow = ctx.createRadialGradient(x, y, 0, x, y, size);
-      glow.addColorStop(0, `${color}08`);
-      glow.addColorStop(0.83, `${color}36`);
-      glow.addColorStop(1, `${color}00`);
-      ctx.fillStyle = glow;
-      ctx.fillRect(x - size, y - size, size * 2, size * 2);
+    ctx.fillStyle = '#293530';
+    ctx.fillRect(-width * 0.34, -h * 0.36, width * 0.24, h * 0.36);
+    ctx.fillRect(width * 0.1, -h * 0.36, width * 0.24, h * 0.36);
+    ctx.beginPath();
+    ctx.moveTo(-width * 0.5, -h * 0.76);
+    ctx.lineTo(width * 0.49, -h * 0.76);
+    ctx.lineTo(width * 0.43, -h * 0.13);
+    ctx.lineTo(-width * 0.39, -h * 0.11);
+    ctx.closePath();
+    const fabric = ctx.createLinearGradient(-width, 0, width, 0);
+    fabric.addColorStop(0, '#252d28');
+    fabric.addColorStop(0.61, cloak);
+    fabric.addColorStop(1, tint);
+    ctx.fillStyle = fabric;
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#1a2520';
+    ctx.stroke();
+    ctx.fillStyle = tint;
+    ctx.fillRect(-width * 0.6, -h * 0.72, width * 0.25, h * 0.13);
+    ctx.fillRect(width * 0.34, -h * 0.72, width * 0.25, h * 0.13);
+    ctx.fillStyle = '#8f9184';
+    ctx.fillRect(-width * 0.23, -h * 0.99, width * 0.46, h * 0.23);
+    ctx.fillStyle = '#c8be9d';
+    ctx.fillRect(-width * 0.2, -h * 0.97, width * 0.33, h * 0.055);
+    ctx.strokeStyle = '#e9d39a';
+    ctx.lineWidth = Math.max(1, width * 0.065);
+    ctx.beginPath();
+    ctx.moveTo(width * 0.36, -h * 0.4);
+    ctx.lineTo(width * 0.81, -h * 0.72);
+    ctx.stroke();
+    if (controlled) {
+      ctx.fillStyle = '#dcac6a';
+      ctx.beginPath();
+      ctx.moveTo(0, -h * 0.66);
+      ctx.lineTo(width * 0.1, -h * 0.55);
+      ctx.lineTo(0, -h * 0.44);
+      ctx.lineTo(-width * 0.1, -h * 0.55);
+      ctx.closePath();
+      ctx.fill();
     }
     ctx.restore();
   }
 
-  point(event: PointerEvent) {
-    const rect = this.canvas.getBoundingClientRect();
-    return {
-      x: ((event.clientX - rect.left) * WIDTH) / rect.width,
-      y: ((event.clientY - rect.top) * HEIGHT) / rect.height,
-    };
+  private animal(unit: Fighter, height: number, tone: string) {
+    const foot = this.project(unit),
+      head = this.project(unit, height);
+    if (!foot || !head) return;
+    const ctx = this.ctx,
+      h = foot.y - head.y;
+    if (h < 2) return;
+    ctx.save();
+    ctx.translate(foot.x, foot.y);
+    ctx.scale(unit.face, 1);
+    ctx.fillStyle = '#3a392d';
+    ctx.fillRect(-h * 0.53, -h * 0.49, h * 0.15, h * 0.49);
+    ctx.fillRect(h * 0.29, -h * 0.47, h * 0.15, h * 0.47);
+    ctx.fillStyle = unit.side === 'ember' ? '#609482' : unit.side === 'ash' ? '#aa6054' : '#897350';
+    ctx.beginPath();
+    ctx.moveTo(-h * 0.73, -h * 0.69);
+    ctx.lineTo(-h * 0.23, -h * 0.84);
+    ctx.lineTo(h * 0.34, -h * 0.73);
+    ctx.lineTo(h * 0.53, -h * 1.01);
+    ctx.lineTo(h * 0.81, -h * 0.69);
+    ctx.lineTo(h * 0.67, -h * 0.43);
+    ctx.lineTo(-h * 0.52, -h * 0.35);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = tone;
+    ctx.fillRect(h * 0.58, -h * 0.72, h * 0.11, h * 0.08);
+    ctx.restore();
   }
 
-  fighterAt(match: Match, point: Point) {
-    let picked: Fighter | null = null;
-    let closest = 27;
-    for (const fighter of match.fighters) {
-      if (fighter.hp <= 0) continue;
-      const gap = distance({ x: fighter.x, y: fighter.y - 12 }, point);
-      if (gap >= closest) continue;
-      picked = fighter;
-      closest = gap;
+  private unitLabel(unit: Fighter, height: number, selected: boolean, tone: string, named = true) {
+    const top = this.project(unit, height),
+      foot = this.project(unit);
+    if (!top || !foot) return;
+    const ctx = this.ctx,
+      w = Math.max(21, Math.min(83, (35 * FOCAL) / top.depth));
+    ctx.fillStyle = '#16211be5';
+    ctx.fillRect(top.x - w / 2 - 1, top.y - 1, w + 2, 5);
+    ctx.fillStyle = tone;
+    ctx.fillRect(top.x - w / 2, top.y, (w * unit.hp) / unit.maxHp, 3);
+    if (named) this.label({ ...top, y: top.y - 5 }, unit.name, selected ? '#fff2bf' : tone);
+    if (selected) {
+      ctx.fillStyle = '#ffe0a0';
+      ctx.beginPath();
+      ctx.moveTo(top.x - 5, top.y - 26);
+      ctx.lineTo(top.x + 5, top.y - 26);
+      ctx.lineTo(top.x, top.y - 20);
+      ctx.closePath();
+      ctx.fill();
     }
-    return picked;
+    this.picks.push({
+      x: top.x,
+      top: top.y - 18,
+      bottom: foot.y + 8,
+      width: Math.max(12, w * 0.59),
+      target: unit,
+    });
+  }
+
+  private effect(effect: Effect, time: number) {
+    if (
+      drawCombatArt(
+        this.ctx,
+        effect,
+        time,
+        (point, height) => this.project(point, height),
+        (point) => this.avatar(point, 39, '#76b8fa', '#284d83', false, false),
+      )
+    )
+      return;
+    const point = this.project(effect, effect.amount === undefined ? 17 : 43);
+    if (!point) return;
+    const ctx = this.ctx,
+      color = effects[effect.type];
+    const origin = effect.origin && this.project(effect.origin, 26);
+    if (origin) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(origin.x, origin.y);
+      ctx.lineTo(point.x, point.y);
+      ctx.stroke();
+    } else if (effect.radius) {
+      const radius = Math.min(320, (effect.radius * FOCAL) / point.depth);
+      ctx.strokeStyle = color + 'a0';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(point.x, point.y, radius, radius * 0.29, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    if (effect.amount)
+      this.label(point, (effect.type === 'heal' ? '+' : '') + effect.amount, color, 14);
+  }
+
+  private minimap(world: Match) {
+    const ctx = this.map,
+      width = ctx.canvas.width,
+      height = ctx.canvas.height,
+      sx = width / WORLD_WIDTH,
+      sy = height / WORLD_HEIGHT;
+    const mapPoint = (p: Point) => ({ x: p.x * sx, y: p.y * sy });
+    ctx.fillStyle = '#202f25';
+    ctx.fillRect(0, 0, width, height);
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = '#68705a';
+    for (const path of world.region === 'frontier'
+      ? FRONTIER_TRAILS
+      : SIEGE_LANES.map((lane) => lane.path)) {
+      ctx.beginPath();
+      path.forEach((point, i) => {
+        const p = mapPoint(point);
+        if (i === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
+      });
+      ctx.stroke();
+    }
+    const dot = (p: Point, color: string, size: number) => {
+      const v = mapPoint(p);
+      ctx.fillStyle = color;
+      ctx.fillRect(v.x - size / 2, v.y - size / 2, size, size);
+    };
+    if (world.region === 'frontier' && !world.practice) {
+      for (const landmark of FRONTIER_LANDMARKS)
+        dot(landmark, landmark.kind === 'portal' ? '#89cdeb' : '#e9bd76', 7);
+    } else if (world.region === 'skirmish') {
+      for (const team of ['ember', 'ash'] as const) dot(TEAM_BASES[team], colors[team], 12);
+      for (const lane of SIEGE_LANES) dot(lane.shop, '#dca858', 6);
+      for (const unit of world.fighters) {
+        if (unit.kind === 'tower') dot(unit, unit.hp > 0 ? colors[unit.side] : '#464b42', 6);
+        if (unit.kind === 'hero' && unit.hp > 0 && unit !== world.controlled)
+          dot(unit, colors[unit.side], 4);
+      }
+    }
+    if (world.practice) {
+      for (const unit of world.fighters) {
+        if (unit !== world.controlled && unit.hp > 0)
+          dot(unit, dispositionColors[dispositionOf(unit, world.controlled)], 6);
+      }
+    }
+    const hero = mapPoint(world.controlled);
+    ctx.save();
+    ctx.translate(hero.x, hero.y);
+    ctx.rotate(world.controlled.heading);
+    ctx.beginPath();
+    ctx.moveTo(0, -8);
+    ctx.lineTo(5, 5);
+    ctx.lineTo(0, 3);
+    ctx.lineTo(-5, 5);
+    ctx.closePath();
+    ctx.fillStyle = '#fff5d4';
+    ctx.fill();
+    ctx.strokeStyle = '#18211a';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  groundAt(event: PointerEvent) {
+    const { x, y } = this.pointerPosition(event);
+    return pointOnGround(
+      (x - VIEW_WIDTH / 2) / FOCAL,
+      (VIEW_HEIGHT / 2 - y) / FOCAL,
+      this.eye,
+      this.sine,
+      this.cosine,
+      PITCH,
+    );
+  }
+
+  private pointerPosition(event: PointerEvent) {
+    const rect = this.canvas.getBoundingClientRect();
+    const x = ((event.clientX - rect.left) * VIEW_WIDTH) / rect.width;
+    const y = ((event.clientY - rect.top) * VIEW_HEIGHT) / rect.height;
+    return { x, y };
+  }
+
+  pick(event: PointerEvent) {
+    const { x, y } = this.pointerPosition(event);
+    for (let i = this.picks.length - 1; i >= 0; i--) {
+      const hit = this.picks[i];
+      if (Math.abs(hit.x - x) <= hit.width && y >= hit.top && y <= hit.bottom) return hit.target;
+    }
+    return null;
   }
 }

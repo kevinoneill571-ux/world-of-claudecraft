@@ -1,5 +1,19 @@
 export const ULTIMATE_SLOT = 3;
 const ULTIMATE_COOLDOWN = 45;
+export const DAMAGE_FOCUSES = ['Intellect', 'Agility'] as const;
+export type DamageFocus = (typeof DAMAGE_FOCUSES)[number];
+
+export const ROLE_TUNING = {
+  braceHeal: 82,
+  bindingHeal: 220,
+  bindingRange: 190,
+  groveHeal: 29,
+  groveRadius: 155,
+  grovePulses: 6,
+  reviveRange: 205,
+  reviveHealthPercent: 55,
+  reviveHealthPercentPerRank: 7,
+} as const;
 
 const wardenCore = [
   {
@@ -7,7 +21,7 @@ const wardenCore = [
     cooldown: 2.6,
     range: 228,
     name: 'Cinder Bolt',
-    key: 'Q',
+    key: '1',
     icon: 'bolt',
     color: '#f3a45f',
     description: 'Hurl fire at a single enemy. Burns the target for your Ashfall combo.',
@@ -17,7 +31,7 @@ const wardenCore = [
     cooldown: 5.5,
     range: 203,
     name: 'Ashfall',
-    key: 'W',
+    key: '2',
     icon: 'burst',
     color: '#f5ce7b',
     description: 'Strike the area around your target. Deals 40% extra damage to burning enemies.',
@@ -26,21 +40,21 @@ const wardenCore = [
     id: 'rift',
     cooldown: 7,
     name: 'Rift Step',
-    key: 'E',
+    key: '3',
     icon: 'step',
     color: '#9bc4ef',
-    description:
-      'Dash toward your cursor or movement direction and damage enemies near the landing.',
+    description: 'Dash in the direction you are facing and damage enemies near the landing.',
   },
   {
-    id: 'last-light',
+    id: 'firebreak',
     cooldown: ULTIMATE_COOLDOWN,
-    name: 'Last Light',
-    key: 'R',
-    icon: 'ward',
-    color: '#8bdac1',
+    range: 203,
+    name: 'Firebreak',
+    key: '4',
+    icon: 'burst',
+    color: '#ff9b65',
     description:
-      'Restore 130 health to all nearby allies, including yourself, and reduce incoming damage by 35% for 5 seconds.',
+      'Ignite a wide area around your target and deal heavy fire damage to enemies caught inside.',
   },
 ] as const;
 
@@ -48,7 +62,7 @@ const tankCore = [
   {
     id: 'rim-strike',
     name: 'Rim Strike',
-    key: 'Q',
+    key: '1',
     icon: 'shield',
     color: '#e5bd80',
     cooldown: 3,
@@ -58,7 +72,7 @@ const tankCore = [
   {
     id: 'challenge',
     name: 'Hold the Line',
-    key: 'W',
+    key: '2',
     icon: 'burst',
     color: '#ef9b7d',
     cooldown: 7,
@@ -67,17 +81,19 @@ const tankCore = [
   {
     id: 'brace',
     name: 'Brace',
-    key: 'E',
+    key: '3',
     icon: 'brace',
     color: '#a2b8e8',
     cooldown: 8,
     description:
-      'Take 35% less damage for 3 seconds. Each rank extends the duration by 0.6 seconds.',
+      'Restore ' +
+      ROLE_TUNING.braceHeal +
+      ' base health to yourself and take 35% less damage for 3 seconds. Each rank adds 0.6 seconds.',
   },
   {
     id: 'stand-together',
     name: 'Stand Together',
-    key: 'R',
+    key: '4',
     icon: 'rampart',
     color: '#f0d18b',
     cooldown: ULTIMATE_COOLDOWN,
@@ -90,42 +106,48 @@ const healerCore = [
   {
     id: 'sunlit-needle',
     name: 'Sunlit Needle',
-    key: 'Q',
+    key: '1',
     icon: 'bolt',
     color: '#f5ce7b',
     cooldown: 2.8,
     range: 228,
-    description: 'Damage an enemy and heal the most injured ally near you, including yourself.',
+    description: 'Deal a small burst of light damage to one enemy.',
   },
   {
     id: 'bind-wounds',
     name: 'Bind Wounds',
-    key: 'W',
+    key: '2',
     icon: 'ward',
     color: '#9ce1b8',
-    cooldown: 4.5,
+    cooldown: 14,
     description:
-      'Restore health to the nearby ally with the lowest health percentage, including yourself.',
+      'Restore ' +
+      ROLE_TUNING.bindingHeal +
+      ' base health instantly to your selected ally in range. With no ally selected, heal the most injured nearby ally or yourself.',
   },
   {
-    id: 'sanctuary-seal',
-    name: 'Sanctuary Seal',
-    key: 'E',
-    icon: 'shield',
-    color: '#9bc4ef',
-    cooldown: 7,
+    id: 'grove-circle',
+    name: 'Grove Circle',
+    key: '3',
+    icon: 'grove',
+    color: '#a8d975',
+    cooldown: 10,
     description:
-      'Shield the nearby ally with the lowest health percentage, including yourself, for up to 5 seconds.',
+      'Grow a field that restores ' +
+      ROLE_TUNING.groveHeal +
+      ' base health each second for ' +
+      ROLE_TUNING.grovePulses +
+      ' seconds to allies inside.',
   },
   {
-    id: 'daybreak-wave',
-    name: 'Daybreak Wave',
-    key: 'R',
+    id: 'last-light',
+    name: 'Last Light',
+    key: '4',
     icon: 'crit',
-    color: '#e2d991',
-    cooldown: ULTIMATE_COOLDOWN,
+    color: '#c6ef99',
+    cooldown: 100,
     description:
-      'Restore 190 health to nearby allies, including yourself, and deal 95 damage to nearby enemies.',
+      'Raise one nearby fallen ally where they died with 55% health. Each rank adds 7 percentage points. Select a fallen ally or let the spell find the nearest one.',
   },
 ] as const;
 
@@ -167,9 +189,10 @@ export const heroClasses = {
     role: 'Damage',
     icon: 'bolt',
     color: '#f3a45f',
-    health: 400,
+    health: 325,
     attack: 27,
-    summary: 'Ignite enemies, then hit them with Ashfall for extra damage.',
+    summary:
+      'Choose Intellect for stronger spells or Agility for stronger attacks and a higher critical chance.',
     abilities: wardenCore,
   },
   tank: {
@@ -177,9 +200,9 @@ export const heroClasses = {
     role: 'Tank',
     icon: 'shield',
     color: '#e5bd80',
-    health: 560,
+    health: 580,
     attack: 24,
-    summary: 'Draw enemies away from your allies and shield the team.',
+    summary: 'Use Strength to withstand enemy attacks, recover health, and protect allies.',
     abilities: tankCore,
   },
   healer: {
@@ -189,16 +212,88 @@ export const heroClasses = {
     color: '#9ce1b8',
     health: 400,
     attack: 23,
-    summary: 'Heal injured allies and earn XP when they finish a fight.',
+    summary: 'Stabilize allies with a big heal, a healing field, or an in-combat resurrection.',
     abilities: healerCore,
   },
 } as const;
 
 export type HeroClassId = keyof typeof heroClasses;
 type ClassAbility = (typeof heroClasses)[HeroClassId]['abilities'][number];
-export type CoreAbility = ClassAbility & { readonly range?: number };
+export type CoreAbility = Omit<
+  ClassAbility,
+  'id' | 'name' | 'description' | 'cooldown' | 'color' | 'range'
+> & {
+  readonly id:
+    | ClassAbility['id']
+    | 'gloom-dart'
+    | 'umbra'
+    | 'eclipse'
+    | 'sear'
+    | 'cleave'
+    | 'inferno'
+    | 'penumbra'
+    | 'scarlet-mercy';
+  readonly name: string;
+  readonly description: string;
+  readonly cooldown: number;
+  readonly color: string;
+  readonly range?: number;
+  readonly healthCost?: number;
+  readonly windup?: number;
+};
 export const CORE_COUNT = wardenCore.length;
 
 export function classTalents(classId: HeroClassId) {
   return [...heroClasses[classId].abilities, ...passiveTalents];
+}
+
+export interface RoleStats {
+  primary: DamageFocus | 'Strength';
+  value: number;
+  mitigation: number;
+  spell: number;
+  attack: number;
+  basicCrit: number;
+  spellCrit: number;
+}
+
+export function classStats(
+  classId: HeroClassId,
+  level: number,
+  focus: DamageFocus = 'Intellect',
+): RoleStats {
+  const growth = Math.max(0, level - 1);
+  if (classId === 'tank') {
+    const strength = 24 + growth * 3;
+    return {
+      primary: 'Strength',
+      value: strength,
+      mitigation: strength * 0.005,
+      spell: 1 + growth * 0.014,
+      attack: 1 + growth * 0.022,
+      basicCrit: 0,
+      spellCrit: 0,
+    };
+  }
+  const value = 24 + growth * 4;
+  if (classId === 'healer')
+    return {
+      primary: 'Intellect',
+      value,
+      mitigation: 0,
+      spell: 1 + growth * 0.025,
+      attack: 1,
+      basicCrit: 0,
+      spellCrit: 0,
+    };
+  const agility = focus === 'Agility';
+  return {
+    primary: focus,
+    value,
+    mitigation: 0,
+    spell: agility ? 1 + growth * 0.009 : 1.12 + growth * 0.024,
+    attack: agility ? 1.22 + growth * 0.036 : 1,
+    basicCrit: agility ? (value - 8) * 0.005 : (value - 8) * 0.0025,
+    spellCrit: agility ? 0.08 + value * 0.0045 : 0.07 + value * 0.003,
+  };
 }

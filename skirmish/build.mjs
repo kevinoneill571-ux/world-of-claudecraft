@@ -8,11 +8,18 @@ if (!process.argv[2]) {
 
 const inputs = [
   '../src/sim/rng.ts',
+  'maps.ts',
+  'combat-input.ts',
   'classes.ts',
   'items.ts',
   'progression.ts',
+  'specializations.ts',
+  'timed-effects.ts',
   'abilities.ts',
   'match.ts',
+  'campaign.ts',
+  'combat-art.ts',
+  'target-portrait.ts',
   'battlefield.ts',
   'client.ts',
 ];

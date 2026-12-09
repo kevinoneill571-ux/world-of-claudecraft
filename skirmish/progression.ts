@@ -1,5 +1,7 @@
 import { CORE_COUNT, passiveTalents } from './classes.ts';
 
+import type { SpecializationId } from './specializations.ts';
+
 export const MAX_LEVEL = 12;
 export const MAX_RANK = 5;
 
@@ -9,6 +11,7 @@ export interface Progression {
   points: number;
   ranks: number[];
   last: number;
+  specialization: { path: SpecializationId; tier: number } | null;
 }
 
 export function createProgression(): Progression {
@@ -18,6 +21,7 @@ export function createProgression(): Progression {
     points: 0,
     ranks: Array<number>(CORE_COUNT + passiveTalents.length).fill(0),
     last: -1,
+    specialization: null,
   };
 }
 
