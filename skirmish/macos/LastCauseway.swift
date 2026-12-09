@@ -62,17 +62,28 @@ final class LastCausewayApp: NSObject, NSApplicationDelegate, WKNavigationDelega
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard verifyOnly else { return }
+        verifyGame(webView, until: .now() + 12)
+    }
+
+    private func verifyGame(_ webView: WKWebView, until deadline: DispatchTime) {
         webView.evaluateJavaScript("""
         document.title === 'The Last Causeway' &&
         document.querySelectorAll('.class-choice').length === 3 &&
-        document.querySelectorAll('.shop-row').length === 5
+        document.querySelectorAll('.party-card').length === 3 &&
+        document.querySelectorAll('.shop-row').length === 5 &&
+        document.querySelector('canvas').width === 2240
         """) { result, error in
             if error == nil && (result as? Bool) == true {
                 print("Verified the bundled game in WKWebView.")
                 exit(0)
             }
-            NSLog("Bundled game verification failed: %@", String(describing: error))
-            exit(1)
+            if DispatchTime.now() >= deadline {
+                NSLog("Bundled game verification failed: %@", String(describing: error))
+                exit(1)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(200)) {
+                self.verifyGame(webView, until: deadline)
+            }
         }
     }
 
